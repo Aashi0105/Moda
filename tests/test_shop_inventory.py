@@ -142,7 +142,8 @@ def test_stock_filtering_levels():
 
     finally:
         import sqlite3
-        conn = sqlite3.connect(os.path.join(ROOT_DIR, "wardrobe.db"))
+        import tools.wardrobe as wardrobe_tool
+        conn = sqlite3.connect(wardrobe_tool.DB_PATH)
         c = conn.cursor()
         c.execute("DELETE FROM wardrobe WHERE product_id LIKE 'TEST-STOCK-%'")
         conn.commit()

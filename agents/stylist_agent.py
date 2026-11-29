@@ -299,8 +299,11 @@ def generate_outfit_options(
         "space suit", "spacesuit", "astronaut", "scuba", "wetsuit", "hazmat", "armor", "armour", "superhero"
     ])
 
-    # 1. Filter strictly for in-stock products (stock_quantity > 0)
-    available_pool = [i for i in wardrobe_items if int(i.get('stock_quantity', 1) or 0) > 0]
+    # 1. Filter strictly for in-stock, non-archived products (stock_quantity > 0 and is_archived == 0)
+    available_pool = [
+        i for i in wardrobe_items
+        if int(i.get('stock_quantity', 1) or 0) > 0 and not int(i.get('is_archived', 0) or 0)
+    ]
 
     # 2. Filter for suitable products based on occasion / formality / office context
     suitable_pool = [i for i in available_pool if is_product_suitable(i, req_formality, is_office=is_office)]

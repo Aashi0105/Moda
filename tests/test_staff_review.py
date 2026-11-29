@@ -33,12 +33,14 @@ from agents.wardrobe_agent import run_wardrobe_agent
 from agents.stylist_agent import run_stylist_agent
 
 
+import services.staff_catalog as staff_catalog
+
 @pytest.fixture(autouse=True)
 def cleanup_test_products():
-    """Fixture to clean up any test products created during tests."""
+    """Fixture to clean up any test products created during tests (in isolated temp DB/JSON)."""
     yield
     # Cleanup any MODA-TEST- products created during tests
-    db_path = os.path.join(ROOT_DIR, "wardrobe.db")
+    db_path = staff_catalog.DB_PATH
     if os.path.exists(db_path):
         conn = sqlite3.connect(db_path)
         c = conn.cursor()
@@ -47,7 +49,7 @@ def cleanup_test_products():
         conn.close()
 
     # Clean inventory.json
-    inv_path = os.path.join(ROOT_DIR, "data", "inventory.json")
+    inv_path = staff_catalog.INVENTORY_JSON_PATH
     if os.path.exists(inv_path):
         with open(inv_path, "r", encoding="utf-8") as f:
             items = json.load(f)
@@ -57,7 +59,7 @@ def cleanup_test_products():
                 json.dump(cleaned, f, indent=2)
 
     # Clean wardrobe.json
-    w_path = os.path.join(ROOT_DIR, "data", "wardrobe.json")
+    w_path = staff_catalog.WARDROBE_JSON_PATH
     if os.path.exists(w_path):
         with open(w_path, "r", encoding="utf-8") as f:
             items = json.load(f)
@@ -103,8 +105,8 @@ def test_successful_product_save():
     assert db_item["category"] == "Top"
     assert db_item["subcategory"] == "Shirt"
 
-    # Verify persistence in data/inventory.json
-    with open(os.path.join(ROOT_DIR, "data", "inventory.json"), "r", encoding="utf-8") as f:
+    # Verify persistence in temp inventory.json
+    with open(staff_catalog.INVENTORY_JSON_PATH, "r", encoding="utf-8") as f:
         inv = json.load(f)
     match = next((i for i in inv if i.get("product_id") == "MODA-TEST-001"), None)
     assert match is not None

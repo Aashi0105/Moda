@@ -225,7 +225,7 @@ function requireStaffAuthApi(req, res, next) {
 }
 
 function setStaffSessionCookie(res, req, token) {
-    const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const isSecure = process.env.NODE_ENV === 'production';
     const parts = [
         `${STAFF_COOKIE_NAME}=${encodeURIComponent(token)}`,
         'HttpOnly',
@@ -238,18 +238,49 @@ function setStaffSessionCookie(res, req, token) {
 }
 
 function clearStaffSessionCookie(res) {
-    res.setHeader('Set-Cookie', `${STAFF_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+    const isSecure = process.env.NODE_ENV === 'production';
+    const parts = [
+        `${STAFF_COOKIE_NAME}=`,
+        'HttpOnly',
+        'SameSite=Lax',
+        'Path=/',
+        'Max-Age=0'
+    ];
+    if (isSecure) parts.push('Secure');
+    res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+// Rate limiter for POST /api/staff/login: max 5 failed attempts per IP per 15 minutes
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILED_ATTEMPTS = 5;
+const loginFailuresByIp = new Map();
+
+function getClientIp(req) {
+    return req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
 }
 
 app.post('/api/staff/login', (req, res) => {
     if (!STAFF_PASSWORD_HASH) {
         return res.status(503).json({ success: false, error: 'Staff authentication is not configured.' });
     }
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const recentFailures = (loginFailuresByIp.get(clientIp) || []).filter(ts => now - ts < LOGIN_WINDOW_MS);
+    if (recentFailures.length >= LOGIN_MAX_FAILED_ATTEMPTS) {
+        loginFailuresByIp.set(clientIp, recentFailures);
+        res.setHeader('Retry-After', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
+        return res.status(429).json({ success: false, error: 'Too many failed login attempts. Please try again later.' });
+    }
+
     const { username, password } = req.body || {};
     const targetUser = username || STAFF_USERNAME;
     if (!verifyStaffCredentials(targetUser, password)) {
+        recentFailures.push(now);
+        loginFailuresByIp.set(clientIp, recentFailures);
         return res.status(401).json({ success: false, error: 'Invalid staff credentials.' });
     }
+
+    loginFailuresByIp.delete(clientIp);
     const token = signStaffSession(STAFF_USERNAME);
     setStaffSessionCookie(res, req, token);
     return res.json({ success: true, user: STAFF_USERNAME });

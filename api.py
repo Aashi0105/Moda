@@ -16,7 +16,7 @@ import base64
 import binascii
 from typing import List, Dict, Any, Optional, Union
 from urllib.parse import unquote
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB decoded image limit
 MAX_UPLOAD_JSON_BYTES = 8 * 1024 * 1024  # Allow base64 overhead (~4/3x) for 5 MB image
@@ -64,9 +64,13 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
         if not clean or clean.startswith("none") or clean in ("n/a", "none needed", "none.", "none available in current inventory"):
             return None
 
-        # 1. Search wardrobe_items (from state) for matching name or product_id (in-stock & DB-backed only)
+        # 1. Search wardrobe_items (from state) for matching name or product_id (in-stock, non-archived DB-backed only)
         for item in wardrobe_items:
-            if item.get("id") is None or int(item.get("stock_quantity", 0) or 0) <= 0:
+            if (
+                item.get("id") is None
+                or int(item.get("stock_quantity", 0) or 0) <= 0
+                or int(item.get("is_archived", 0) or 0) != 0
+            ):
                 continue
             cat_val = str(item.get("category", "")).lower()
             p_id = str(item.get("product_id", "")).lower()
@@ -94,7 +98,11 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
             from tools.wardrobe import get_wardrobe_items
             db_items = get_wardrobe_items(category=cat, in_stock_only=True) or get_wardrobe_items(in_stock_only=True)
             for item in db_items:
-                if item.get("id") is None or int(item.get("stock_quantity", 0) or 0) <= 0:
+                if (
+                    item.get("id") is None
+                    or int(item.get("stock_quantity", 0) or 0) <= 0
+                    or int(item.get("is_archived", 0) or 0) != 0
+                ):
                     continue
                 p_id = str(item.get("product_id", "")).lower()
                 name = str(item.get("name", "")).lower()
@@ -221,7 +229,7 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
         if origin and origin in allowed:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, PATCH, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Internal-Token")
 
     def _verify_internal_token(self) -> bool:
@@ -277,14 +285,15 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"success": True, "taxonomy": opts}, indent=2).encode("utf-8"))
             return
 
-        # Staff products list endpoint
+        # Staff products list endpoint (excludes archived by default)
         if clean_path in ["/api/staff/products", "/staff/products"]:
             from tools.wardrobe import get_wardrobe_items
             self.send_response(200)
             self._set_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            all_prods = get_wardrobe_items(in_stock_only=False)
+            include_archived = "include_archived=1" in self.path or "include_archived=true" in self.path.lower()
+            all_prods = get_wardrobe_items(in_stock_only=False, include_archived=include_archived)
             self.wfile.write(json.dumps({"success": True, "products": all_prods, "total": len(all_prods)}, indent=2).encode("utf-8"))
             return
 
@@ -607,12 +616,16 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
                     outfit_options, _notice, _msg = generate_outfit_options(user_prompt, wdata, witems)
                 outfit_options = outfit_options or []
 
-                # Verify every item in outfit_options is DB-backed (id not None) and in stock (stock > 0)
+                # Verify every item in outfit_options is DB-backed (id not None), in stock (stock > 0), and not archived
                 verified_options = []
                 for opt in outfit_options:
                     opt_items = [
                         it for it in (opt.get("items") or [])
-                        if it.get("id") is not None and int(it.get("stock") or it.get("stock_quantity") or 0) > 0
+                        if (
+                            it.get("id") is not None
+                            and int(it.get("stock") or it.get("stock_quantity") or 0) > 0
+                            and not int(it.get("is_archived", 0) or 0)
+                        )
                     ]
                     if opt_items:
                         opt_copy = dict(opt)
@@ -706,11 +719,79 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def _extract_staff_product_ref(self, clean_path: str) -> Optional[str]:
+        for prefix in ("/api/staff/products/", "/staff/products/"):
+            if clean_path.startswith(prefix):
+                ref = unquote(clean_path[len(prefix):]).strip("/")
+                if ref:
+                    return ref
+        return None
+
+    def _send_json(self, status_code: int, payload: Dict[str, Any]):
+        self.send_response(status_code)
+        self._set_cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+    def do_PATCH(self):
+        """Update product price, stock, or tags."""
+        if not self._verify_internal_token():
+            return
+        clean_path = self.path.split("?")[0]
+        prod_ref = self._extract_staff_product_ref(clean_path)
+        if not prod_ref:
+            self._send_json(404, {"success": False, "error": "Endpoint not found."})
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else ""
+            payload = json.loads(body) if body else {}
+
+            from services.staff_catalog import update_staff_product
+            updated = update_staff_product(prod_ref, payload)
+            self._send_json(200, {
+                "success": True,
+                "message": f"Product '{updated['name']}' ({updated['product_id']}) updated.",
+                "product": updated,
+            })
+        except LookupError as le:
+            self._send_json(404, {"success": False, "error": str(le)})
+        except ValueError as ve:
+            self._send_json(422, {"success": False, "error": str(ve)})
+        except Exception as e:
+            self._send_json(500, {"success": False, "error": str(e)})
+
+    def do_DELETE(self):
+        """Soft-archive a product (excluded from recommendations)."""
+        if not self._verify_internal_token():
+            return
+        clean_path = self.path.split("?")[0]
+        prod_ref = self._extract_staff_product_ref(clean_path)
+        if not prod_ref:
+            self._send_json(404, {"success": False, "error": "Endpoint not found."})
+            return
+
+        try:
+            from services.staff_catalog import archive_staff_product
+            archived = archive_staff_product(prod_ref)
+            self._send_json(200, {
+                "success": True,
+                "message": f"Product '{archived['name']}' ({archived['product_id']}) archived.",
+                "product": archived,
+            })
+        except LookupError as le:
+            self._send_json(404, {"success": False, "error": str(le)})
+        except Exception as e:
+            self._send_json(500, {"success": False, "error": str(e)})
+
 
 def run_api_server(port: int = 5000):
-    """Starts the HTTP API server bound strictly to loopback 127.0.0.1."""
+    """Starts the threaded HTTP API server bound strictly to loopback 127.0.0.1."""
     server_address = ("127.0.0.1", port)
-    httpd = HTTPServer(server_address, LangGraphAPIHandler)
+    httpd = ThreadingHTTPServer(server_address, LangGraphAPIHandler)
+    httpd.daemon_threads = True
     print(f"🚀 Moda LangGraph API server running at http://127.0.0.1:{port}/recommend")
     try:
         httpd.serve_forever()

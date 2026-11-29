@@ -8,7 +8,7 @@ import socket
 import sys
 import threading
 import time
-from http.server import HTTPServer
+from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -36,7 +36,8 @@ def api_server(monkeypatch):
     if not os.environ.get("INTERNAL_API_TOKEN"):
         monkeypatch.setenv("INTERNAL_API_TOKEN", "test-internal-token-12345")
     port = _get_free_port()
-    httpd = HTTPServer(("127.0.0.1", port), api.LangGraphAPIHandler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), api.LangGraphAPIHandler)
+    httpd.daemon_threads = True
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.1)
@@ -258,3 +259,144 @@ def test_f11_api_load_env_does_not_overwrite_existing_env(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", sentinel)
     api._load_env_file()
     assert os.environ.get("GEMINI_API_KEY") == sentinel
+
+
+# ---------------------------------------------------------------------------
+# F-07: ThreadingHTTPServer, SQLite WAL mode, busy timeout & atomic JSON writes
+# ---------------------------------------------------------------------------
+
+def test_f07_threading_server_and_sqlite_wal_mode(tmp_path):
+    import inspect
+    import tools.wardrobe as wardrobe_tool
+    import services.staff_catalog as staff_catalog
+
+    # api.py uses ThreadingHTTPServer
+    src = inspect.getsource(api.run_api_server)
+    assert "ThreadingHTTPServer" in src
+
+    # SQLite connection uses WAL mode and busy_timeout
+    conn = wardrobe_tool.get_db_connection()
+    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    timeout_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.close()
+    assert str(mode).lower() == "wal"
+    assert int(timeout_ms) >= 5000
+
+    # Atomic JSON write creates target cleanly without leftover temp files
+    target = str(tmp_path / "atomic_test.json")
+    staff_catalog._atomic_write_json(target, [{"ok": True}])
+    assert os.path.exists(target)
+    leftovers = [f for f in os.listdir(tmp_path) if f.startswith(".tmp_")]
+    assert leftovers == []
+
+
+def test_tests_are_isolated_from_real_wardrobe_db():
+    import tools.wardrobe as wardrobe_tool
+    real_db = os.path.realpath(os.path.join(ROOT_DIR, "wardrobe.db"))
+    active_db = os.path.realpath(wardrobe_tool.DB_PATH)
+    assert active_db != real_db, "Tests must use an isolated temporary DB, not real wardrobe.db"
+
+
+# ---------------------------------------------------------------------------
+# F-06: PATCH edit, stock update, DELETE soft-archive & recommendation exclusion
+# ---------------------------------------------------------------------------
+
+def test_f06_edit_stock_update_and_archive_via_api(api_server):
+    import requests
+    from services.staff_catalog import save_staff_product
+    from tools.wardrobe import get_wardrobe_items, get_product_by_id
+    from agents.stylist_agent import generate_outfit_options
+
+    # 1. Create a unique product in isolated temp DB
+    created = save_staff_product({
+        "name": "Phase3 Edit Archive Shirt",
+        "product_id": "MODA-P3-EDIT-001",
+        "category": "Top",
+        "subcategory": "Shirt",
+        "color": "Blue",
+        "pattern": "Solid",
+        "formality": "Smart Casual",
+        "season": ["All Season"],
+        "price": 1599,
+        "available_sizes": ["M", "L"],
+        "stock_quantity": 3,
+        "image": "/uploads/blue_shirt.jpeg",
+        "needs_review": True,
+    })
+    prod_id = created["id"]
+
+    # 2. PATCH edit price, stock, and tags
+    patch_res = requests.patch(
+        f"{api_server}/api/staff/products/{prod_id}",
+        headers=_internal_headers(),
+        json={
+            "price": 1999,
+            "stock_quantity": 5,
+            "pattern": "Striped",
+            "formality": "Formal",
+        },
+        timeout=5,
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    updated = patch_res.json()["product"]
+    assert updated["price"] == 1999.0
+    assert updated["stock_quantity"] == 5
+    assert updated["pattern"] == "Striped"
+    assert updated["formality"] == "Formal"
+    assert updated["needs_review"] == 0
+
+    # 3. Quick stock_delta update (-1 and -4 -> 0 stock)
+    delta_res = requests.patch(
+        f"{api_server}/api/staff/products/{prod_id}",
+        headers=_internal_headers(),
+        json={"stock_delta": -5},
+        timeout=5,
+    )
+    assert delta_res.status_code == 200, delta_res.text
+    assert delta_res.json()["product"]["stock_quantity"] == 0
+
+    # Zero-stock item is excluded from active recommendation queries & stylist
+    in_stock_ids = {i["product_id"] for i in get_wardrobe_items(in_stock_only=True)}
+    assert "MODA-P3-EDIT-001" not in in_stock_ids
+
+    # Restore stock to 4, verify it becomes eligible
+    restock_res = requests.patch(
+        f"{api_server}/api/staff/products/{prod_id}",
+        headers=_internal_headers(),
+        json={"stock_delta": 4},
+        timeout=5,
+    )
+    assert restock_res.status_code == 200
+    assert restock_res.json()["product"]["stock_quantity"] == 4
+    in_stock_ids = {i["product_id"] for i in get_wardrobe_items(in_stock_only=True)}
+    assert "MODA-P3-EDIT-001" in in_stock_ids
+
+    # 4. DELETE (soft archive)
+    del_res = requests.delete(
+        f"{api_server}/api/staff/products/{prod_id}",
+        headers=_internal_headers(),
+        timeout=5,
+    )
+    assert del_res.status_code == 200, del_res.text
+    assert del_res.json()["product"]["is_archived"] == 1
+
+    # Soft-archived row still exists in DB, but is excluded from active catalog & all recommendations
+    db_row = get_product_by_id(prod_id)
+    assert db_row is not None and db_row["is_archived"] == 1
+
+    active_catalog_ids = {i["product_id"] for i in get_wardrobe_items(in_stock_only=False)}
+    assert "MODA-P3-EDIT-001" not in active_catalog_ids
+
+    # Even if passed directly to generate_outfit_options, archived item is excluded
+    opts, is_notice, _ = generate_outfit_options(
+        "Formal - Looking for Top",
+        weather_data={"city": "Vadodara", "temperature": 26.0, "weather": "Clear"},
+        wardrobe_items=[db_row],
+    )
+    assert opts == []
+    assert is_notice is True
+
+    # Also excluded from parse_outfit_from_text
+    parsed = api.parse_outfit_from_text("- **Top:** Phase3 Edit Archive Shirt", wardrobe_items=[db_row])
+    assert parsed["top"] is None
+

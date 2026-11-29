@@ -23,6 +23,7 @@ yarn-error.log*
 # Database (regenerated with setup_db.py)
 wardrobe.db
 *.sqlite3
+backup_pre_phase3/
 
 # User & runtime data — never commit personal profiles or user activity
 data/users.json

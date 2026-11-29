@@ -15,13 +15,16 @@ import os
 import json
 from typing import List, Dict, Any
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "wardrobe.db")
-INVENTORY_JSON_PATH = os.path.join(os.path.dirname(__file__), "data", "inventory.json")
+DB_PATH = os.environ.get("MODA_DB_PATH") or os.path.join(os.path.dirname(__file__), "wardrobe.db")
+INVENTORY_JSON_PATH = os.environ.get("MODA_INVENTORY_JSON_PATH") or os.path.join(os.path.dirname(__file__), "data", "inventory.json")
 
 
 def init_wardrobe_db(force_reseed: bool = False):
     """Initializes the SQLite database with shop inventory schema and realistic items."""
-    conn = sqlite3.connect(DB_PATH)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn.execute("PRAGMA busy_timeout = 15000")
+    conn.execute("PRAGMA journal_mode = WAL")
     cursor = conn.cursor()
 
     # Check if table exists and inspect columns
@@ -36,6 +39,12 @@ def init_wardrobe_db(force_reseed: bool = False):
         if not required_cols.issubset(cols):
             print("[setup_db] Old schema detected. Rebuilding table with Phase 2 Shop Inventory schema...")
             needs_migration = True
+        else:
+            if "is_archived" not in cols:
+                cursor.execute("ALTER TABLE wardrobe ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+            if "needs_review" not in cols:
+                cursor.execute("ALTER TABLE wardrobe ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
 
     if force_reseed or needs_migration or not table_exists:
         cursor.execute("DROP TABLE IF EXISTS wardrobe")
@@ -55,7 +64,9 @@ def init_wardrobe_db(force_reseed: bool = False):
                 available_sizes TEXT NOT NULL DEFAULT '[]',
                 stock_quantity INTEGER NOT NULL DEFAULT 0,
                 temp_min_c REAL NOT NULL DEFAULT 10.0,
-                temp_max_c REAL NOT NULL DEFAULT 30.0
+                temp_max_c REAL NOT NULL DEFAULT 30.0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                needs_review INTEGER NOT NULL DEFAULT 0
             );
         """)
         conn.commit()

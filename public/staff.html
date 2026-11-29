@@ -532,6 +532,115 @@
     @keyframes spin {
       to { transform: rotate(360deg); }
     }
+
+    /* Inventory Toolbar, Actions & Edit Modal */
+    .inventory-controls {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .search-input {
+      background: var(--input-bg);
+      border: 1px solid var(--input-border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      color: #fff;
+      font-size: 13px;
+      min-width: 220px;
+    }
+
+    .filter-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .stock-ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .stock-step-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 1px solid var(--input-border);
+      background: var(--input-bg);
+      color: #fff;
+      font-weight: 700;
+      cursor: pointer;
+      line-height: 1;
+    }
+
+    .stock-step-btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .row-actions {
+      display: inline-flex;
+      gap: 6px;
+    }
+
+    .action-btn {
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--input-border);
+      background: var(--input-bg);
+      color: var(--text-main);
+      cursor: pointer;
+    }
+
+    .action-btn:hover {
+      border-color: var(--accent);
+    }
+
+    .action-btn-archive {
+      color: #f87171;
+      border-color: rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.08);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 24px;
+      width: 100%;
+      max-width: 680px;
+      max-height: 90vh;
+      overflow-y: auto;
+      box-shadow: var(--shadow);
+    }
   </style>
 </head>
 <body>
@@ -728,9 +837,16 @@
 
   <!-- Real-time Shop Inventory List -->
   <div class="inventory-section">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:12px; flex-wrap:wrap;">
       <h3 style="font-size:18px; font-weight:600;">Current Shop Inventory (<span id="totalProductsCount">0</span> products)</h3>
-      <button class="sample-chip" onclick="loadCurrentInventory()">🔄 Refresh Inventory</button>
+      <div class="inventory-controls">
+        <input type="text" id="inventorySearchInput" class="search-input" placeholder="Search name, SKU, category, color..." oninput="renderInventoryTable()" />
+        <label class="filter-toggle">
+          <input type="checkbox" id="needsReviewFilter" onchange="renderInventoryTable()" />
+          <span>⚠️ Needs Review Only</span>
+        </label>
+        <button class="sample-chip" onclick="loadCurrentInventory()">🔄 Refresh Inventory</button>
+      </div>
     </div>
     <div class="table-container">
       <table>
@@ -743,13 +859,85 @@
             <th>Color</th>
             <th>Price</th>
             <th>Stock</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody id="inventoryTableBody">
-          <tr><td colspan="7" style="text-align:center; padding:24px;">Loading inventory...</td></tr>
+          <tr><td colspan="8" style="text-align:center; padding:24px;">Loading inventory...</td></tr>
         </tbody>
       </table>
     </div>
+  </div>
+</div>
+
+<!-- Edit Product Modal (no Gemini Vision re-tagging) -->
+<div class="modal-backdrop" id="editModalBackdrop">
+  <div class="modal-card">
+    <div class="card-title">
+      <span>✏️ Edit Product (<code id="editModalSku"></code>)</span>
+      <button type="button" class="action-btn" onclick="closeEditModal()">✕ Close</button>
+    </div>
+    <form id="editProductForm" onsubmit="handleEditSubmit(event)">
+      <input type="hidden" id="editProdDbId" />
+      <div class="form-grid">
+        <div class="form-group full">
+          <label for="editProdName">Product Name *</label>
+          <input type="text" id="editProdName" required />
+        </div>
+        <div class="form-group">
+          <label for="editProdPrice">Retail Price (₹) *</label>
+          <input type="number" id="editProdPrice" min="0" step="1" required />
+        </div>
+        <div class="form-group">
+          <label for="editProdStock">Stock Quantity *</label>
+          <input type="number" id="editProdStock" min="0" step="1" required />
+        </div>
+        <div class="form-group full">
+          <label>Available Sizes *</label>
+          <div class="size-chips" id="editSizesGroup">
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="XS"><span class="size-pill">XS</span></label>
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="S"><span class="size-pill">S</span></label>
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="M"><span class="size-pill">M</span></label>
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="L"><span class="size-pill">L</span></label>
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="XL"><span class="size-pill">XL</span></label>
+            <label class="size-checkbox-label"><input type="checkbox" name="editSizes" value="One Size"><span class="size-pill">One Size</span></label>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="editCatSelect">Category *</label>
+          <select id="editCatSelect" onchange="onEditCategoryChanged()" required></select>
+        </div>
+        <div class="form-group">
+          <label for="editSubcatSelect">Subcategory *</label>
+          <select id="editSubcatSelect" required></select>
+        </div>
+        <div class="form-group">
+          <label for="editColorSelect">Dominant Color *</label>
+          <select id="editColorSelect" required></select>
+        </div>
+        <div class="form-group">
+          <label for="editPatternSelect">Pattern *</label>
+          <select id="editPatternSelect" required></select>
+        </div>
+        <div class="form-group">
+          <label for="editFormalitySelect">Occasion Formality *</label>
+          <select id="editFormalitySelect" required></select>
+        </div>
+        <div class="form-group">
+          <label>Season Compatibility *</label>
+          <div class="season-chips" id="editSeasonsGroup">
+            <label class="season-checkbox-label"><input type="checkbox" name="editSeasons" value="Summer"><span class="season-pill">Summer</span></label>
+            <label class="season-checkbox-label"><input type="checkbox" name="editSeasons" value="Winter"><span class="season-pill">Winter</span></label>
+            <label class="season-checkbox-label"><input type="checkbox" name="editSeasons" value="Monsoon/Rainy"><span class="season-pill">Monsoon</span></label>
+            <label class="season-checkbox-label"><input type="checkbox" name="editSeasons" value="All Season"><span class="season-pill">All Season</span></label>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; margin-top:20px;">
+        <button type="submit" id="saveEditBtn" class="btn btn-primary" style="margin-top:0;">💾 Save Changes</button>
+        <button type="button" class="action-btn" onclick="closeEditModal()">Cancel</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -758,6 +946,8 @@
   let taxonomyData = null;
   let currentImagePath = "";
   let currentImageUrl = "";
+  let lastHasUncertainFields = false;
+  let allProducts = [];
 
   // Initialization
   document.addEventListener("DOMContentLoaded", async () => {
@@ -801,11 +991,23 @@
     populateSelectOptions(document.getElementById("colorSelect"), "Select Color...", taxonomyData.colors || []);
     populateSelectOptions(document.getElementById("patternSelect"), "Select Pattern...", taxonomyData.patterns || []);
     populateSelectOptions(document.getElementById("formalitySelect"), "Select Formality...", taxonomyData.formalities || []);
+
+    populateSelectOptions(document.getElementById("editCatSelect"), "Select Category...", taxonomyData.categories || []);
+    populateSelectOptions(document.getElementById("editColorSelect"), "Select Color...", taxonomyData.colors || []);
+    populateSelectOptions(document.getElementById("editPatternSelect"), "Select Pattern...", taxonomyData.patterns || []);
+    populateSelectOptions(document.getElementById("editFormalitySelect"), "Select Formality...", taxonomyData.formalities || []);
   }
 
   function onCategoryChanged() {
     const cat = document.getElementById("catSelect").value;
     const subSelect = document.getElementById("subcatSelect");
+    const subs = (cat && taxonomyData && taxonomyData.subcategories[cat]) ? taxonomyData.subcategories[cat] : [];
+    populateSelectOptions(subSelect, "Select Subcategory...", subs);
+  }
+
+  function onEditCategoryChanged() {
+    const cat = document.getElementById("editCatSelect").value;
+    const subSelect = document.getElementById("editSubcatSelect");
     const subs = (cat && taxonomyData && taxonomyData.subcategories[cat]) ? taxonomyData.subcategories[cat] : [];
     populateSelectOptions(subSelect, "Select Subcategory...", subs);
   }
@@ -1004,6 +1206,7 @@
     }
 
     // Mark review hint badge
+    lastHasUncertainFields = hasUncertainFields;
     const reviewBadge = document.getElementById("reviewHintBadge");
     reviewBadge.style.display = hasUncertainFields ? "inline-block" : "none";
 
@@ -1046,6 +1249,7 @@
       pattern: document.getElementById("patternSelect").value,
       formality: document.getElementById("formalitySelect").value,
       season: selectedSeasons,
+      needs_review: lastHasUncertainFields,
       image: currentImageUrl || `/uploads/${document.getElementById("prodId").value.toLowerCase()}.jpg`
     };
 
@@ -1086,79 +1290,274 @@
       if (!res.ok || !data.success || !Array.isArray(data.products)) {
         throw new Error((data && data.error) || `HTTP ${res.status}`);
       }
-      document.getElementById("totalProductsCount").textContent = data.products.length;
-
-      if (data.products.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;">No products in inventory yet.</td></tr>';
-        return;
-      }
-
-      // Render most recent first using safe DOM nodes (prevents XSS)
-      const sorted = [...data.products].reverse();
-      tbody.innerHTML = '';
-      sorted.forEach(p => {
-        const tr = document.createElement('tr');
-
-        const tdName = document.createElement('td');
-        tdName.className = 'td-name';
-        const img = document.createElement('img');
-        img.className = 'prod-thumb';
-        const rawImg = String(p.image || p.img || '').trim();
-        img.src = (rawImg.startsWith('/uploads/') || rawImg.startsWith('/assets/') || /^https?:\/\//i.test(rawImg))
-          ? rawImg
-          : '/uploads/blue_shirt.jpeg';
-        img.onerror = function () { this.src = '/uploads/blue_shirt.jpeg'; };
-        const nameSpan = document.createElement('span');
-        nameSpan.textContent = p.name || '';
-        tdName.appendChild(img);
-        tdName.appendChild(nameSpan);
-        tr.appendChild(tdName);
-
-        const tdSku = document.createElement('td');
-        const codeEl = document.createElement('code');
-        codeEl.textContent = p.product_id || '';
-        tdSku.appendChild(codeEl);
-        tr.appendChild(tdSku);
-
-        const tdCat = document.createElement('td');
-        tdCat.textContent = `${p.category || ''} / ${p.subcategory || '-'}`;
-        tr.appendChild(tdCat);
-
-        const tdForm = document.createElement('td');
-        tdForm.textContent = p.formality || '';
-        tr.appendChild(tdForm);
-
-        const tdColor = document.createElement('td');
-        tdColor.textContent = p.color || '';
-        tr.appendChild(tdColor);
-
-        const tdPrice = document.createElement('td');
-        tdPrice.style.fontWeight = '600';
-        tdPrice.style.color = '#fff';
-        tdPrice.textContent = `₹${Number(p.price || 0).toLocaleString()}`;
-        tr.appendChild(tdPrice);
-
-        const tdStock = document.createElement('td');
-        const stockSpan = document.createElement('span');
-        const qty = Number(p.stock_quantity || 0);
-        stockSpan.className = `stock-badge ${qty > 0 ? 'stock-in' : 'stock-out'}`;
-        stockSpan.textContent = qty > 0 ? `In Stock (${qty})` : 'Out of Stock (0)';
-        tdStock.appendChild(stockSpan);
-        tr.appendChild(tdStock);
-
-        tbody.appendChild(tr);
-      });
+      allProducts = data.products;
+      renderInventoryTable();
     } catch(e) {
       showAlert("danger", "Failed to load shop inventory: " + e.message);
       tbody.innerHTML = '';
       const errTr = document.createElement('tr');
       const errTd = document.createElement('td');
-      errTd.colSpan = 7;
+      errTd.colSpan = 8;
       errTd.style.textAlign = 'center';
       errTd.style.color = '#f87171';
       errTd.textContent = 'Unable to load shop inventory. Please refresh or check backend status.';
       errTr.appendChild(errTd);
       tbody.appendChild(errTr);
+    }
+  }
+
+  function isProductNeedsReview(p) {
+    if (Boolean(p.needs_review)) return true;
+    const missingAttr = !p.category || !p.subcategory || !p.color || !p.formality || !p.pattern;
+    return missingAttr;
+  }
+
+  function renderInventoryTable() {
+    const tbody = document.getElementById("inventoryTableBody");
+    const searchEl = document.getElementById("inventorySearchInput");
+    const reviewEl = document.getElementById("needsReviewFilter");
+    const query = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const needsReviewOnly = Boolean(reviewEl && reviewEl.checked);
+
+    const filtered = [...allProducts].reverse().filter(p => {
+      if (needsReviewOnly && !isProductNeedsReview(p)) return false;
+      if (!query) return true;
+      const haystack = [p.name, p.product_id, p.category, p.subcategory, p.color, p.formality]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+
+    document.getElementById("totalProductsCount").textContent = filtered.length;
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = '';
+      const emptyTr = document.createElement('tr');
+      const emptyTd = document.createElement('td');
+      emptyTd.colSpan = 8;
+      emptyTd.style.textAlign = 'center';
+      emptyTd.textContent = allProducts.length === 0 ? 'No products in inventory yet.' : 'No matching products found.';
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
+      return;
+    }
+
+    tbody.innerHTML = '';
+    filtered.forEach(p => {
+      const tr = document.createElement('tr');
+
+      const tdName = document.createElement('td');
+      tdName.className = 'td-name';
+      const img = document.createElement('img');
+      img.className = 'prod-thumb';
+      const rawImg = String(p.image || p.img || '').trim();
+      img.src = (rawImg.startsWith('/uploads/') || rawImg.startsWith('/assets/') || /^https?:\/\//i.test(rawImg))
+        ? rawImg
+        : '/uploads/blue_shirt.jpeg';
+      img.onerror = function () { this.src = '/uploads/blue_shirt.jpeg'; };
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = p.name || '';
+      tdName.appendChild(img);
+      tdName.appendChild(nameSpan);
+      if (isProductNeedsReview(p)) {
+        const revTag = document.createElement('span');
+        revTag.className = 'confidence-tag review';
+        revTag.textContent = 'Needs Review';
+        tdName.appendChild(revTag);
+      }
+      tr.appendChild(tdName);
+
+      const tdSku = document.createElement('td');
+      const codeEl = document.createElement('code');
+      codeEl.textContent = p.product_id || '';
+      tdSku.appendChild(codeEl);
+      tr.appendChild(tdSku);
+
+      const tdCat = document.createElement('td');
+      tdCat.textContent = `${p.category || ''} / ${p.subcategory || '-'}`;
+      tr.appendChild(tdCat);
+
+      const tdForm = document.createElement('td');
+      tdForm.textContent = p.formality || '';
+      tr.appendChild(tdForm);
+
+      const tdColor = document.createElement('td');
+      tdColor.textContent = p.color || '';
+      tr.appendChild(tdColor);
+
+      const tdPrice = document.createElement('td');
+      tdPrice.style.fontWeight = '600';
+      tdPrice.style.color = '#fff';
+      tdPrice.textContent = `₹${Number(p.price || 0).toLocaleString()}`;
+      tr.appendChild(tdPrice);
+
+      const tdStock = document.createElement('td');
+      const stockCtrl = document.createElement('div');
+      stockCtrl.className = 'stock-ctrl';
+      const qty = Number(p.stock_quantity || 0);
+
+      const decBtn = document.createElement('button');
+      decBtn.type = 'button';
+      decBtn.className = 'stock-step-btn';
+      decBtn.textContent = '−';
+      decBtn.title = 'Decrease stock by 1';
+      decBtn.disabled = qty <= 0;
+      decBtn.addEventListener('click', () => adjustStock(p, -1));
+
+      const stockSpan = document.createElement('span');
+      stockSpan.className = `stock-badge ${qty > 0 ? 'stock-in' : 'stock-out'}`;
+      stockSpan.textContent = qty > 0 ? `In Stock (${qty})` : 'Out of Stock (0)';
+
+      const incBtn = document.createElement('button');
+      incBtn.type = 'button';
+      incBtn.className = 'stock-step-btn';
+      incBtn.textContent = '+';
+      incBtn.title = 'Increase stock by 1';
+      incBtn.addEventListener('click', () => adjustStock(p, 1));
+
+      stockCtrl.appendChild(decBtn);
+      stockCtrl.appendChild(stockSpan);
+      stockCtrl.appendChild(incBtn);
+      tdStock.appendChild(stockCtrl);
+      tr.appendChild(tdStock);
+
+      const tdActions = document.createElement('td');
+      const actionsWrap = document.createElement('div');
+      actionsWrap.className = 'row-actions';
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'action-btn';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => openEditModal(p));
+
+      const archBtn = document.createElement('button');
+      archBtn.type = 'button';
+      archBtn.className = 'action-btn action-btn-archive';
+      archBtn.textContent = 'Archive';
+      archBtn.addEventListener('click', () => archiveProduct(p));
+
+      actionsWrap.appendChild(editBtn);
+      actionsWrap.appendChild(archBtn);
+      tdActions.appendChild(actionsWrap);
+      tr.appendChild(tdActions);
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function adjustStock(product, delta) {
+    try {
+      const res = await fetch(`/api/staff/products/${encodeURIComponent(product.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stock_delta: delta })
+      });
+      if (res.status === 401) { window.location.reload(); return; }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      showAlert("success", `Updated stock for ${data.product.name} (${data.product.product_id}) to ${data.product.stock_quantity}.`);
+      await loadCurrentInventory();
+    } catch (err) {
+      showAlert("danger", "Failed to update stock: " + err.message);
+    }
+  }
+
+  function openEditModal(p) {
+    document.getElementById("editProdDbId").value = p.id;
+    document.getElementById("editModalSku").textContent = p.product_id || '';
+    document.getElementById("editProdName").value = p.name || '';
+    document.getElementById("editProdPrice").value = p.price ?? 0;
+    document.getElementById("editProdStock").value = p.stock_quantity ?? 0;
+
+    const sizes = Array.isArray(p.available_sizes) ? p.available_sizes : [];
+    document.querySelectorAll("input[name='editSizes']").forEach(cb => {
+      cb.checked = sizes.includes(cb.value);
+    });
+
+    const catEl = document.getElementById("editCatSelect");
+    catEl.value = p.category || '';
+    onEditCategoryChanged();
+    document.getElementById("editSubcatSelect").value = p.subcategory || '';
+    document.getElementById("editColorSelect").value = p.color || '';
+    document.getElementById("editPatternSelect").value = p.pattern || 'Solid';
+    document.getElementById("editFormalitySelect").value = p.formality || '';
+
+    const seasons = Array.isArray(p.season) ? p.season : [p.season || 'All Season'];
+    document.querySelectorAll("input[name='editSeasons']").forEach(cb => {
+      cb.checked = seasons.includes(cb.value);
+    });
+
+    document.getElementById("editModalBackdrop").classList.add("open");
+  }
+
+  function closeEditModal() {
+    document.getElementById("editModalBackdrop").classList.remove("open");
+  }
+
+  async function handleEditSubmit(event) {
+    event.preventDefault();
+    const id = document.getElementById("editProdDbId").value;
+    const btn = document.getElementById("saveEditBtn");
+    btn.disabled = true;
+
+    const selectedSizes = Array.from(document.querySelectorAll("input[name='editSizes']:checked")).map(cb => cb.value);
+    const selectedSeasons = Array.from(document.querySelectorAll("input[name='editSeasons']:checked")).map(cb => cb.value);
+
+    const payload = {
+      name: document.getElementById("editProdName").value.trim(),
+      price: parseFloat(document.getElementById("editProdPrice").value),
+      stock_quantity: parseInt(document.getElementById("editProdStock").value, 10),
+      available_sizes: selectedSizes,
+      category: document.getElementById("editCatSelect").value,
+      subcategory: document.getElementById("editSubcatSelect").value,
+      color: document.getElementById("editColorSelect").value,
+      pattern: document.getElementById("editPatternSelect").value,
+      formality: document.getElementById("editFormalitySelect").value,
+      season: selectedSeasons
+    };
+
+    try {
+      const res = await fetch(`/api/staff/products/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.status === 401) { window.location.reload(); return; }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      closeEditModal();
+      showAlert("success", `Saved edits to ${data.product.name} (${data.product.product_id}).`);
+      await loadCurrentInventory();
+    } catch (err) {
+      showAlert("danger", "Update Error: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function archiveProduct(product) {
+    const confirmed = window.confirm(`Archive "${product.name}" (${product.product_id})? Archived products are removed from active inventory and never recommended.`);
+    if (!confirmed) return;
+
+    try {
+      const res = await fetch(`/api/staff/products/${encodeURIComponent(product.id)}`, {
+        method: 'DELETE'
+      });
+      if (res.status === 401) { window.location.reload(); return; }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      showAlert("success", `Archived product: ${product.name} (${product.product_id}).`);
+      await loadCurrentInventory();
+    } catch (err) {
+      showAlert("danger", "Archive Error: " + err.message);
     }
   }
 

@@ -6,10 +6,11 @@
 const assert = require('assert');
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -93,7 +94,15 @@ async function run() {
     const NODE_PORT = 3098;
     const PY_PORT = 5098;
     const NODE_DOWN_PORT = 3097;
+    const NODE_PROD_PORT = 3096;
     const PY_DOWN_PORT = 5999; // Unused port simulating Python offline
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'moda-express-test-'));
+    const tempDbPath = path.join(tempDir, 'wardrobe.db');
+    const tempInventoryPath = path.join(tempDir, 'inventory.json');
+    const tempWardrobePath = path.join(tempDir, 'wardrobe.json');
+    fs.copyFileSync(path.join(ROOT_DIR, 'data', 'inventory.json'), tempInventoryPath);
+    fs.copyFileSync(path.join(ROOT_DIR, 'data', 'wardrobe.json'), tempWardrobePath);
 
     const TEST_STAFF_USER = 'staff';
     const TEST_STAFF_PASS = 'test-staff-pass-' + crypto.randomBytes(8).toString('hex');
@@ -110,8 +119,13 @@ async function run() {
         STAFF_SESSION_SECRET: TEST_SESSION_SECRET,
         INTERNAL_API_TOKEN: TEST_INTERNAL_TOKEN,
         ALLOWED_ORIGINS,
+        MODA_DB_PATH: tempDbPath,
+        MODA_INVENTORY_JSON_PATH: tempInventoryPath,
+        MODA_WARDROBE_JSON_PATH: tempWardrobePath,
         PYTHONUNBUFFERED: '1'
     };
+
+    execFileSync('python', ['setup_db.py'], { cwd: ROOT_DIR, env: sharedEnv });
 
     const pyProc = spawn('python', ['-u', 'api.py'], {
         cwd: ROOT_DIR,
@@ -128,6 +142,11 @@ async function run() {
         env: { ...sharedEnv, PORT: String(NODE_DOWN_PORT), LANGGRAPH_PORT: String(PY_DOWN_PORT) },
         stdio: 'ignore'
     });
+    const nodeProdProc = spawn(process.execPath, ['server.js'], {
+        cwd: ROOT_DIR,
+        env: { ...sharedEnv, PORT: String(NODE_PROD_PORT), NODE_ENV: 'production' },
+        stdio: 'ignore'
+    });
 
     const createdFiles = [];
 
@@ -135,6 +154,7 @@ async function run() {
         await waitForServer(NODE_PORT, '/');
         await waitForServer(PY_PORT, '/health', { 'X-Internal-Token': TEST_INTERNAL_TOKEN });
         await waitForServer(NODE_DOWN_PORT, '/');
+        await waitForServer(NODE_PROD_PORT, '/');
 
         // 1. F-01: Unauthenticated access to /staff and /api/staff/* must return 401; login/logout works; Python requires token
         console.log('[Test F-01] Checking staff authentication, cookie, logout, and internal token...');
@@ -165,6 +185,7 @@ async function run() {
         const setCookie = goodLogin.headers['set-cookie'];
         assert(setCookie && setCookie.length > 0, 'Missing Set-Cookie on staff login');
         assert(setCookie[0].includes('HttpOnly'), 'Session cookie must be HttpOnly');
+        assert(!setCookie[0].includes('; Secure'), 'Session cookie must not include Secure in local dev');
         const cookiePair = setCookie[0].split(';')[0];
 
         // Authenticated /staff and /api/staff/products -> 200
@@ -208,6 +229,61 @@ async function run() {
         assert.strictEqual(bigOther.status, 413, `Expected 413 for >100KB JSON on /recommend, got ${bigOther.status}`);
         console.log('  PASS F-04');
 
+        // F-06: Staff product edit, stock +/- update, and soft archive via Express proxy
+        console.log('[Test F-06] Checking Express proxy PATCH/DELETE product lifecycle...');
+        const uniqueSku = 'TEST-EXPRESS-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        const createdProdRes = await httpRequest(NODE_PORT, 'POST', '/api/staff/save-product', {
+            product_id: uniqueSku,
+            name: 'Express Test Linen Shirt',
+            category: 'Top',
+            subcategory: 'Shirt',
+            color: 'White',
+            pattern: 'Solid',
+            formality: 'Casual',
+            season: ['Summer'],
+            available_sizes: ['M', 'L'],
+            price: 49.5,
+            stock_quantity: 4
+        }, { Cookie: cookiePair });
+        assert.strictEqual(createdProdRes.status, 200, `Expected 200 saving test product, got ${createdProdRes.status}: ${createdProdRes.body}`);
+        const createdProd = JSON.parse(createdProdRes.body).product;
+        assert(createdProd && createdProd.id, 'Saved product missing id');
+
+        const patchRes = await httpRequest(NODE_PORT, 'PATCH', `/api/staff/products/${createdProd.id}`, {
+            price: 55,
+            stock_delta: -2,
+            color: 'Navy',
+            formality: 'Smart Casual',
+            season: ['All Season']
+        }, { Cookie: cookiePair });
+        assert.strictEqual(patchRes.status, 200, `Expected 200 on PATCH product, got ${patchRes.status}: ${patchRes.body}`);
+        const patchedProd = JSON.parse(patchRes.body).product;
+        assert.strictEqual(Number(patchedProd.price), 55);
+        assert.strictEqual(Number(patchedProd.stock_quantity), 2);
+        assert.strictEqual(patchedProd.color, 'Navy');
+        assert.strictEqual(patchedProd.formality, 'Smart Casual');
+        assert(Array.isArray(patchedProd.season) && patchedProd.season.includes('All Season'));
+
+        const delRes = await httpRequest(NODE_PORT, 'DELETE', `/api/staff/products/${createdProd.id}`, null, { Cookie: cookiePair });
+        assert.strictEqual(delRes.status, 200, `Expected 200 on DELETE archive, got ${delRes.status}: ${delRes.body}`);
+        const archivedProd = JSON.parse(delRes.body).product;
+        assert.strictEqual(archivedProd.is_archived, 1);
+
+        const listAfterArchive = await httpRequest(NODE_PORT, 'GET', '/api/staff/products', null, { Cookie: cookiePair });
+        assert.strictEqual(listAfterArchive.status, 200);
+        const listedProducts = JSON.parse(listAfterArchive.body).products || [];
+        assert(!listedProducts.some((p) => p.id === createdProd.id), 'Archived product must not appear in default staff products list');
+
+        const recAfterArchive = await httpRequest(NODE_PORT, 'POST', '/recommend', {
+            query: 'casual outfit',
+            occasion: 'Casual'
+        });
+        assert.strictEqual(recAfterArchive.status, 200, `Expected 200 on /recommend, got ${recAfterArchive.status}: ${recAfterArchive.body}`);
+        const recPayload = JSON.parse(recAfterArchive.body);
+        const recommendedIds = (recPayload.options || []).flatMap((opt) => (opt.items || []).map((it) => it.id));
+        assert(!recommendedIds.includes(createdProd.id), 'Archived product must never appear in /recommend results');
+        console.log('  PASS F-06 (Express CRUD & archive)');
+
         // Logout clears session -> /staff and /api/staff/products return 401 again
         const logoutRes = await httpRequest(NODE_PORT, 'POST', '/api/staff/logout', {}, { Cookie: cookiePair });
         assert.strictEqual(logoutRes.status, 200);
@@ -216,6 +292,30 @@ async function run() {
         });
         assert.strictEqual(afterLogout.status, 401, 'Expected 401 after logout');
         console.log('  PASS F-01 (logout)');
+
+        // Production cookie Secure flag + Login rate limiting (429 after 5 failed attempts)
+        console.log('[Test Security] Checking Secure cookie in NODE_ENV=production and login 429 rate limiting...');
+        const prodGoodLogin = await httpRequest(NODE_PROD_PORT, 'POST', '/api/staff/login', {
+            username: TEST_STAFF_USER,
+            password: TEST_STAFF_PASS
+        });
+        assert.strictEqual(prodGoodLogin.status, 200);
+        const prodCookie = prodGoodLogin.headers['set-cookie'];
+        assert(prodCookie && prodCookie[0].includes('; Secure'), 'Session cookie must include Secure when NODE_ENV=production');
+
+        for (let attempt = 1; attempt <= 5; attempt++) {
+            const failRes = await httpRequest(NODE_PROD_PORT, 'POST', '/api/staff/login', {
+                username: TEST_STAFF_USER,
+                password: 'definitely-wrong-password'
+            });
+            assert.strictEqual(failRes.status, 401, `Attempt ${attempt} should return 401, got ${failRes.status}`);
+        }
+        const rateLimitedRes = await httpRequest(NODE_PROD_PORT, 'POST', '/api/staff/login', {
+            username: TEST_STAFF_USER,
+            password: 'definitely-wrong-password'
+        });
+        assert.strictEqual(rateLimitedRes.status, 429, `6th failed login must return 429, got ${rateLimitedRes.status}`);
+        console.log('  PASS Security (Secure cookie + 429 rate limit)');
 
         // 4. F-05: Python down returns 503 (no hardcoded fallback); live /recommend excludes zero-stock
         console.log('[Test F-05] Checking Python-down 503 and zero-stock exclusion...');
@@ -270,6 +370,11 @@ async function run() {
         assert(staffHtml.includes('pct < 70'), 'staff.html must use 70% threshold');
         assert(!staffHtml.includes('pct >= 75'), 'staff.html still uses 75% threshold');
         assert(staffHtml.includes('Failed to load shop inventory'), 'staff.html must show alert on inventory load failure');
+        assert(staffHtml.includes('openEditModal('), 'staff.html missing Edit modal handler');
+        assert(staffHtml.includes('adjustStock('), 'staff.html missing +/- stock handler');
+        assert(staffHtml.includes('archiveProduct('), 'staff.html missing archive handler');
+        assert(staffHtml.includes('inventorySearchInput'), 'staff.html missing search input');
+        assert(staffHtml.includes('needsReviewFilter'), 'staff.html missing Needs Review filter');
         console.log('  PASS F-09 & F-13');
 
         console.log('ALL EXPRESS SECURITY & RELIABILITY TESTS PASSED');
@@ -280,6 +385,8 @@ async function run() {
         try { pyProc.kill(); } catch (e) {}
         try { nodeProc.kill(); } catch (e) {}
         try { nodeDownProc.kill(); } catch (e) {}
+        try { nodeProdProc.kill(); } catch (e) {}
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (e) {}
     }
 }
 
