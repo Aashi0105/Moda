@@ -5,12 +5,29 @@ and returns structured JSON recommendations to the Node.js / Express website ser
 """
 
 import os
+import io
 import sys
 import re
+import hmac
 import json
 import time
+import uuid
+import base64
+import binascii
 from typing import List, Dict, Any, Optional, Union
+from urllib.parse import unquote
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB decoded image limit
+MAX_UPLOAD_JSON_BYTES = 8 * 1024 * 1024  # Allow base64 overhead (~4/3x) for 5 MB image
+ALLOWED_UPLOAD_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_PILLOW_FORMATS = {"JPEG", "PNG", "WEBP"}
+UPLOAD_MIME_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -25,7 +42,7 @@ def _load_env_file():
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
-                    os.environ[k.strip()] = v.strip().strip("'\"")
+                    os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 _load_env_file()
 sys.path.append(os.path.dirname(__file__))
@@ -47,8 +64,10 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
         if not clean or clean.startswith("none") or clean in ("n/a", "none needed", "none.", "none available in current inventory"):
             return None
 
-        # 1. Search wardrobe_items (from state) for matching name or product_id
+        # 1. Search wardrobe_items (from state) for matching name or product_id (in-stock & DB-backed only)
         for item in wardrobe_items:
+            if item.get("id") is None or int(item.get("stock_quantity", 0) or 0) <= 0:
+                continue
             cat_val = str(item.get("category", "")).lower()
             p_id = str(item.get("product_id", "")).lower()
             name = str(item.get("name", "")).lower()
@@ -70,11 +89,13 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
                         "stock_quantity": item.get("stock_quantity")
                     }
 
-        # 2. Fallback: Search the full SQLite wardrobe database (wardrobe.db) directly
+        # 2. Fallback: Search the full SQLite wardrobe database (wardrobe.db) strictly in-stock
         try:
             from tools.wardrobe import get_wardrobe_items
-            db_items = get_wardrobe_items(category=cat, in_stock_only=False) or get_wardrobe_items(in_stock_only=False)
+            db_items = get_wardrobe_items(category=cat, in_stock_only=True) or get_wardrobe_items(in_stock_only=True)
             for item in db_items:
+                if item.get("id") is None or int(item.get("stock_quantity", 0) or 0) <= 0:
+                    continue
                 p_id = str(item.get("product_id", "")).lower()
                 name = str(item.get("name", "")).lower()
                 if (p_id and p_id in clean) or (name and (name in clean or clean in name)):
@@ -96,15 +117,7 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
         except Exception:
             pass
 
-        return {
-            "id": None,
-            "product_id": None,
-            "name": clean_name,
-            "image": None,
-            "price": None,
-            "available_sizes": [],
-            "stock_quantity": 0
-        }
+        return None
 
     # Detect if response is an inventory limitation notice
     is_notice = ("inventory notice" in text.lower() or
@@ -198,10 +211,33 @@ def parse_outfit_from_text(text: str, wardrobe_items: List[dict] = None) -> dict
 class LangGraphAPIHandler(BaseHTTPRequestHandler):
     """HTTP Request Handler exposing POST /recommend and POST /api/recommend."""
 
+    def _get_allowed_origins(self) -> List[str]:
+        raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+        return [o.strip() for o in raw.split(",") if o.strip()]
+
     def _set_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin", "")
+        allowed = self._get_allowed_origins()
+        if origin and origin in allowed:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Internal-Token")
+
+    def _verify_internal_token(self) -> bool:
+        expected = os.getenv("INTERNAL_API_TOKEN", "")
+        provided = self.headers.get("X-Internal-Token", "")
+        if not expected or not hmac.compare_digest(provided, expected):
+            self.send_response(401)
+            self._set_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "success": False,
+                "error": "Unauthorized: invalid or missing X-Internal-Token"
+            }).encode("utf-8"))
+            return False
+        return True
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -210,11 +246,13 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """Health check, info, staff HTML, and staff catalog endpoints."""
+        if not self._verify_internal_token():
+            return
         clean_path = self.path.split("?")[0]
         
         # Serve staff review page
         if clean_path in ["/staff", "/staff.html"]:
-            staff_html_path = os.path.join(os.path.dirname(__file__), "staff.html")
+            staff_html_path = os.path.join(os.path.dirname(__file__), "public", "staff.html")
             if os.path.exists(staff_html_path):
                 self.send_response(200)
                 self._set_cors_headers()
@@ -252,19 +290,43 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
 
         # Serve static uploads if requested from api.py
         if clean_path.startswith("/uploads/"):
-            fname = clean_path.replace("/uploads/", "")
-            fpath = os.path.join(os.path.dirname(__file__), "public", "uploads", fname)
-            if not os.path.exists(fpath):
-                fpath = os.path.join(os.path.dirname(__file__), "test_images", fname)
-            if os.path.exists(fpath):
+            raw_rel = unquote(clean_path[len("/uploads/"):])
+            fname = os.path.basename(raw_rel)
+            if not raw_rel or raw_rel != fname or ".." in raw_rel or "/" in raw_rel or "\\" in raw_rel:
+                self.send_response(403)
+                self._set_cors_headers()
+                self.end_headers()
+                return
+
+            _, ext = os.path.splitext(fname)
+            ext = ext.lower()
+            if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                self.send_response(403)
+                self._set_cors_headers()
+                self.end_headers()
+                return
+
+            uploads_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "public", "uploads"))
+            fpath = os.path.realpath(os.path.join(uploads_dir, fname))
+            if os.path.commonpath([uploads_dir, fpath]) != uploads_dir:
+                self.send_response(403)
+                self._set_cors_headers()
+                self.end_headers()
+                return
+
+            if os.path.isfile(fpath):
                 self.send_response(200)
                 self._set_cors_headers()
-                ct = "image/jpeg" if fpath.endswith((".jpg", ".jpeg")) else "image/png" if fpath.endswith(".png") else "application/octet-stream"
-                self.send_header("Content-Type", ct)
+                self.send_header("Content-Type", UPLOAD_MIME_TYPES.get(ext, "application/octet-stream"))
                 self.end_headers()
                 with open(fpath, "rb") as f:
                     self.wfile.write(f.read())
                 return
+
+            self.send_response(404)
+            self._set_cors_headers()
+            self.end_headers()
+            return
 
         # Weather endpoint for live customer UI display
         if clean_path in ["/api/weather", "/weather"]:
@@ -302,7 +364,7 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
 
         # Serve customer-facing index.html at root
         if clean_path in ["/", "/index.html"]:
-            idx_path = os.path.join(os.path.dirname(__file__), "index.html")
+            idx_path = os.path.join(os.path.dirname(__file__), "public", "index.html")
             if os.path.exists(idx_path):
                 self.send_response(200)
                 self._set_cors_headers()
@@ -330,6 +392,8 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Recommendation and Staff Catalog endpoints."""
+        if not self._verify_internal_token():
+            return
         clean_path = self.path.split("?")[0]
 
         # 1. Staff: Tag Image endpoint
@@ -399,19 +463,72 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
         if clean_path in ["/api/staff/upload-image", "/staff/upload-image"]:
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
+                if content_length <= 0:
+                    raise ValueError("Empty request body.")
+                if content_length > MAX_UPLOAD_JSON_BYTES:
+                    self.send_response(413)
+                    self._set_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "success": False,
+                        "error": "Upload payload exceeds 5 MB maximum image size."
+                    }).encode("utf-8"))
+                    return
+
                 body = self.rfile.read(content_length).decode("utf-8")
                 payload = json.loads(body) if body else {}
 
-                fname = payload.get("filename", f"upload_{int(time.time())}.jpg")
+                raw_fname = str(payload.get("filename") or "")
+                base_fname = os.path.basename(raw_fname.replace("\\", "/"))
+                _, ext = os.path.splitext(base_fname)
+                ext = ext.lower()
+                if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                    raise ValueError(
+                        f"Unsupported file extension '{ext or 'none'}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}"
+                    )
+
                 raw_b64 = payload.get("image_base64", "")
+                if not isinstance(raw_b64, str) or not raw_b64.strip():
+                    raise ValueError("Field 'image_base64' is required.")
                 if "," in raw_b64:
                     raw_b64 = raw_b64.split(",", 1)[-1]
 
-                import base64
-                img_bytes = base64.b64decode(raw_b64)
-                uploads_dir = os.path.join(os.path.dirname(__file__), "public", "uploads")
+                try:
+                    img_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+                except (binascii.Error, ValueError) as b64_err:
+                    raise ValueError(f"Invalid base64 image payload: {b64_err}")
+
+                if len(img_bytes) == 0:
+                    raise ValueError("Uploaded image is empty.")
+                if len(img_bytes) > MAX_UPLOAD_BYTES:
+                    self.send_response(413)
+                    self._set_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "success": False,
+                        "error": "Image exceeds 5 MB maximum allowed size."
+                    }).encode("utf-8"))
+                    return
+
+                from PIL import Image, UnidentifiedImageError
+                try:
+                    with Image.open(io.BytesIO(img_bytes)) as img:
+                        img_format = (img.format or "").upper()
+                        img.verify()
+                    if img_format not in ALLOWED_PILLOW_FORMATS:
+                        raise ValueError(f"Unsupported image format '{img_format}'.")
+                except (UnidentifiedImageError, OSError, ValueError) as img_err:
+                    raise ValueError(f"Invalid or corrupted image file: {img_err}")
+
+                safe_fname = f"{uuid.uuid4().hex}{ext}"
+                uploads_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "public", "uploads"))
                 os.makedirs(uploads_dir, exist_ok=True)
-                target_path = os.path.join(uploads_dir, fname)
+                target_path = os.path.realpath(os.path.join(uploads_dir, safe_fname))
+                if os.path.commonpath([uploads_dir, target_path]) != uploads_dir:
+                    raise ValueError("Invalid upload destination path.")
+
                 with open(target_path, "wb") as f:
                     f.write(img_bytes)
 
@@ -421,9 +538,9 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({
                     "success": True,
-                    "filename": fname,
+                    "filename": safe_fname,
                     "image_path": target_path,
-                    "image_url": f"/uploads/{fname}"
+                    "image_url": f"/uploads/{safe_fname}"
                 }).encode("utf-8"))
                 return
             except Exception as e:
@@ -432,6 +549,7 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
         # 4. Recommendation pipeline
         if clean_path in ["/recommend", "/api/recommend", "/api/recommendations", "/api/inspiration/recommend"]:
             try:
@@ -484,10 +602,23 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
                 parsed_outfit = parse_outfit_from_text(raw_response, witems)
 
                 outfit_options = final_state.get("outfit_options")
-                if not outfit_options and witems:
+                if not outfit_options and witems and not final_state.get("inventory_notice", False):
                     from agents.stylist_agent import generate_outfit_options
                     outfit_options, _notice, _msg = generate_outfit_options(user_prompt, wdata, witems)
                 outfit_options = outfit_options or []
+
+                # Verify every item in outfit_options is DB-backed (id not None) and in stock (stock > 0)
+                verified_options = []
+                for opt in outfit_options:
+                    opt_items = [
+                        it for it in (opt.get("items") or [])
+                        if it.get("id") is not None and int(it.get("stock") or it.get("stock_quantity") or 0) > 0
+                    ]
+                    if opt_items:
+                        opt_copy = dict(opt)
+                        opt_copy["items"] = opt_items
+                        verified_options.append(opt_copy)
+                outfit_options = verified_options
 
                 # Sanitized customer product cards (legacy format from Look 1)
                 customer_products = []
@@ -504,7 +635,14 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
                 else:
                     for cat_key in ["top", "bottom", "dress", "shoes", "outerwear"]:
                         item = parsed_outfit.get(cat_key)
-                        if item and isinstance(item, dict) and item.get("name") and not str(item.get("name", "")).lower().startswith("none"):
+                        if (
+                            item
+                            and isinstance(item, dict)
+                            and item.get("id") is not None
+                            and int(item.get("stock_quantity", 0) or 0) > 0
+                            and item.get("name")
+                            and not str(item.get("name", "")).lower().startswith("none")
+                        ):
                             customer_products.append({
                                 "name": item.get("name"),
                                 "category": cat_key.capitalize(),
@@ -570,10 +708,10 @@ class LangGraphAPIHandler(BaseHTTPRequestHandler):
 
 
 def run_api_server(port: int = 5000):
-    """Starts the HTTP API server."""
-    server_address = ("", port)
+    """Starts the HTTP API server bound strictly to loopback 127.0.0.1."""
+    server_address = ("127.0.0.1", port)
     httpd = HTTPServer(server_address, LangGraphAPIHandler)
-    print(f"🚀 Moda LangGraph API server running at http://localhost:{port}/recommend")
+    print(f"🚀 Moda LangGraph API server running at http://127.0.0.1:{port}/recommend")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -582,5 +720,5 @@ def run_api_server(port: int = 5000):
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 5000))
+    port = int(os.getenv("LANGGRAPH_PORT", 5000))
     run_api_server(port=port)

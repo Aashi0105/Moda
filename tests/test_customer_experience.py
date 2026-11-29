@@ -95,6 +95,7 @@ def test_product_type_selection_single_items():
 # 3. CURRENT WEATHER IS INCORPORATED
 # ------------------------------------------------------------------------------
 
+@pytest.mark.network
 def test_weather_incorporation_and_display():
     """Verify weather agent produces valid weather data and can format for display."""
     w_res = run_weather_agent("Vadodara")
@@ -306,5 +307,5 @@ def test_staff_workflow_unaffected():
     assert len(errs) == 0
 
     # 3. Staff HTML page exists
-    staff_path = os.path.join(ROOT_DIR, "staff.html")
+    staff_path = os.path.join(ROOT_DIR, "public", "staff.html")
     assert os.path.exists(staff_path)

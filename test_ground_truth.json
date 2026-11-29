@@ -1,0 +1,66 @@
+{
+  "beige_sneakers.png": {
+    "category": "Shoes",
+    "subcategory": "Sneakers",
+    "color": "Beige",
+    "pattern": "Solid",
+    "formality": "Casual",
+    "season": ["All Season"]
+  },
+  "blue_heels.png": {
+    "category": "Shoes",
+    "subcategory": "Heels",
+    "color": "Blue",
+    "pattern": "Solid",
+    "formality": "Smart Casual",
+    "season": ["Summer", "All Season"]
+  },
+  "blue_jeans.png": {
+    "category": "Bottom",
+    "subcategory": "Jeans",
+    "color": "Blue",
+    "pattern": "Solid",
+    "formality": "Casual",
+    "season": ["All Season"]
+  },
+  "blue_shirt.jpeg": {
+    "category": "Top",
+    "subcategory": "Shirt",
+    "color": "Blue",
+    "pattern": "Striped",
+    "formality": "Smart Casual",
+    "season": ["Summer", "All Season"]
+  },
+  "red_dress.png": {
+    "category": "Dress",
+    "subcategory": "Mini Dress",
+    "color": "Red",
+    "pattern": "Solid",
+    "formality": "Smart Casual",
+    "season": ["Summer", "All Season"]
+  },
+  "red_maxi_dress.jpg": {
+    "category": "Dress",
+    "subcategory": "Maxi Dress",
+    "color": "Red",
+    "pattern": "Solid",
+    "formality": "Formal",
+    "season": ["Summer"]
+  },
+  "striped_shirt.png": {
+    "category": "Top",
+    "subcategory": "Shirt",
+    "color": "Multicolor",
+    "pattern": "Striped",
+    "formality": "Smart Casual",
+    "season": ["Summer", "All Season"]
+  },
+  "sunglasses.png": {
+    "category": "Accessory",
+    "subcategory": "Sunglasses",
+    "color": "Black",
+    "pattern": "Solid",
+    "formality": "Casual",
+    "season": ["Summer", "All Season"]
+  }
+}

@@ -217,7 +217,7 @@ def run_wardrobe_agent(query: str, weather_data: Dict[str, Any] = None) -> Dict[
                         formality=args.get("formality"),
                         season=args.get("season"),
                         max_temp_c=args.get("max_temp_c"),
-                        in_stock_only=args.get("in_stock_only", True)
+                        in_stock_only=True  # Always enforce in-stock inventory; ignore any LLM-supplied flag
                     )
                     tool_executed = True
                     break

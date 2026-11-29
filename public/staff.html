@@ -542,7 +542,15 @@
       <div class="brand-logo">Moda</div>
       <span class="badge-staff">Staff Cataloging</span>
     </div>
-    <div class="tagline">Phase 3 — Review, Correct & Confirm AI Tagged Garments into Shop Inventory</div>
+    <div style="display:flex; align-items:center; gap:16px; flex-wrap:wrap;">
+      <div class="tagline">Review, Correct & Confirm AI Tagged Garments into Shop Inventory</div>
+      <a href="/" style="font-size:12px; font-weight:600; color:var(--text-muted); text-decoration:none; padding:6px 12px; border:1px solid var(--card-border); border-radius:8px; display:inline-flex; align-items:center; gap:6px; background:var(--card-bg); transition:all 0.2s;" onmouseover="this.style.color='#fff'; this.style.borderColor='var(--accent)'" onmouseout="this.style.color='var(--text-muted)'; this.style.borderColor='var(--card-border)'">
+        <span>← In-Store Stylist</span>
+      </a>
+      <button type="button" onclick="logoutStaff()" style="font-size:12px; font-weight:600; color:#f87171; padding:6px 12px; border:1px solid rgba(239,68,68,0.35); border-radius:8px; background:rgba(239,68,68,0.08); cursor:pointer;">
+        Sign Out
+      </button>
+    </div>
   </header>
 
   <!-- Notification Banner -->
@@ -772,48 +780,34 @@
     }
   }
 
+  function populateSelectOptions(selectEl, placeholder, items) {
+    selectEl.innerHTML = '';
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '';
+    defaultOpt.textContent = placeholder;
+    selectEl.appendChild(defaultOpt);
+    items.forEach(val => {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val;
+      selectEl.appendChild(opt);
+    });
+  }
+
   function populateDropdowns() {
     if (!taxonomyData) return;
 
-    // Categories
-    const catSelect = document.getElementById("catSelect");
-    catSelect.innerHTML = '<option value="">Select Category...</option>';
-    taxonomyData.categories.forEach(c => {
-      catSelect.innerHTML += `<option value="${c}">${c}</option>`;
-    });
-
-    // Colors
-    const colorSelect = document.getElementById("colorSelect");
-    colorSelect.innerHTML = '<option value="">Select Color...</option>';
-    taxonomyData.colors.forEach(c => {
-      colorSelect.innerHTML += `<option value="${c}">${c}</option>`;
-    });
-
-    // Patterns
-    const patternSelect = document.getElementById("patternSelect");
-    patternSelect.innerHTML = '<option value="">Select Pattern...</option>';
-    taxonomyData.patterns.forEach(p => {
-      patternSelect.innerHTML += `<option value="${p}">${p}</option>`;
-    });
-
-    // Formalities
-    const formSelect = document.getElementById("formalitySelect");
-    formSelect.innerHTML = '<option value="">Select Formality...</option>';
-    taxonomyData.formalities.forEach(f => {
-      formSelect.innerHTML += `<option value="${f}">${f}</option>`;
-    });
+    populateSelectOptions(document.getElementById("catSelect"), "Select Category...", taxonomyData.categories || []);
+    populateSelectOptions(document.getElementById("colorSelect"), "Select Color...", taxonomyData.colors || []);
+    populateSelectOptions(document.getElementById("patternSelect"), "Select Pattern...", taxonomyData.patterns || []);
+    populateSelectOptions(document.getElementById("formalitySelect"), "Select Formality...", taxonomyData.formalities || []);
   }
 
   function onCategoryChanged() {
     const cat = document.getElementById("catSelect").value;
     const subSelect = document.getElementById("subcatSelect");
-    subSelect.innerHTML = '<option value="">Select Subcategory...</option>';
-
-    if (cat && taxonomyData && taxonomyData.subcategories[cat]) {
-      taxonomyData.subcategories[cat].forEach(s => {
-        subSelect.innerHTML += `<option value="${s}">${s}</option>`;
-      });
-    }
+    const subs = (cat && taxonomyData && taxonomyData.subcategories[cat]) ? taxonomyData.subcategories[cat] : [];
+    populateSelectOptions(subSelect, "Select Subcategory...", subs);
   }
 
   // File Upload Handling
@@ -848,6 +842,19 @@
   }
 
   async function handleFileUpload(file) {
+    const allowedExt = /\.(jpg|jpeg|png|webp)$/i;
+    const maxBytes = 5 * 1024 * 1024;
+    if (!allowedExt.test(file.name || '')) {
+      showAlert("danger", "Unsupported file type. Please upload a JPG, PNG, or WEBP image.");
+      setAiStatus("Error", false);
+      return;
+    }
+    if (file.size > maxBytes) {
+      showAlert("danger", "Image file exceeds the 5 MB limit. Please choose a smaller photo.");
+      setAiStatus("Error", false);
+      return;
+    }
+
     showAlert("warning", "Uploading garment and analyzing with Gemini Vision...");
     setAiStatus("Analyzing...", true);
 
@@ -865,8 +872,13 @@
             image_base64: base64Data
           })
         });
-        const uploadData = await uploadRes.json();
-        if (!uploadData.success) throw new Error(uploadData.error || "Upload failed");
+        let uploadData = {};
+        try {
+          uploadData = await uploadRes.json();
+        } catch (_) {
+          throw new Error(`Upload failed with HTTP ${uploadRes.status}`);
+        }
+        if (!uploadRes.ok || !uploadData.success) throw new Error(uploadData.error || `Upload failed (${uploadRes.status})`);
 
         currentImagePath = uploadData.image_path;
         currentImageUrl = uploadData.image_url;
@@ -934,26 +946,31 @@
 
     let hasUncertainFields = false;
 
-    // Helper for confidence badge
-    function setBadge(elementId, info) {
+    // Helper for confidence badge & input highlight (consistent 70% Needs Review threshold)
+    function setBadge(elementId, info, inputId) {
       const el = document.getElementById(elementId);
+      const inputEl = inputId ? document.getElementById(inputId) : null;
       if (!info || info.value === null) {
         el.textContent = "AI: null (review required)";
         el.className = "confidence-tag review";
+        if (inputEl) inputEl.classList.add("needs-review-input");
         hasUncertainFields = true;
       } else {
         const pct = Math.round((info.confidence || 0) * 100);
-        el.textContent = `AI: ${pct}%`;
-        el.className = `confidence-tag ${pct >= 75 ? 'high' : 'review'}`;
+        const needsReview = Boolean(info.needs_review) || pct < 70;
+        el.textContent = needsReview ? `AI: ${pct}% (review)` : `AI: ${pct}%`;
+        el.className = `confidence-tag ${needsReview ? 'review' : 'high'}`;
+        if (inputEl) inputEl.classList.toggle("needs-review-input", needsReview);
+        if (needsReview) hasUncertainFields = true;
       }
     }
 
-    setBadge("confCategory", tags.category);
-    setBadge("confSubcategory", tags.subcategory);
-    setBadge("confColor", tags.color);
-    setBadge("confPattern", tags.pattern);
-    setBadge("confFormality", tags.formality);
-    setBadge("confSeason", tags.season);
+    setBadge("confCategory", tags.category, "catSelect");
+    setBadge("confSubcategory", tags.subcategory, "subcatSelect");
+    setBadge("confColor", tags.color, "colorSelect");
+    setBadge("confPattern", tags.pattern, "patternSelect");
+    setBadge("confFormality", tags.formality, "formalitySelect");
+    setBadge("confSeason", tags.season, "seasonsGroup");
 
     // Populate Category
     if (tags.category && tags.category.value) {
@@ -1058,41 +1075,98 @@
 
   // Load Inventory Table
   async function loadCurrentInventory() {
+    const tbody = document.getElementById("inventoryTableBody");
     try {
       const res = await fetch('/api/staff/products');
-      const data = await res.json();
-      if (data.success && data.products) {
-        const tbody = document.getElementById("inventoryTableBody");
-        document.getElementById("totalProductsCount").textContent = data.products.length;
-
-        if (data.products.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;">No products in inventory yet.</td></tr>';
-          return;
-        }
-
-        // Render most recent first
-        const sorted = [...data.products].reverse();
-        tbody.innerHTML = sorted.map(p => `
-          <tr>
-            <td class="td-name">
-              <img class="prod-thumb" src="${p.image || p.img || '/uploads/blue_shirt.jpeg'}" onerror="this.src='/uploads/blue_shirt.jpeg'">
-              <span>${p.name}</span>
-            </td>
-            <td><code>${p.product_id}</code></td>
-            <td>${p.category} / ${p.subcategory || '-'}</td>
-            <td>${p.formality}</td>
-            <td>${p.color}</td>
-            <td style="font-weight:600; color:#fff;">₹${p.price.toLocaleString()}</td>
-            <td>
-              <span class="stock-badge ${p.stock_quantity > 0 ? 'stock-in' : 'stock-out'}">
-                ${p.stock_quantity > 0 ? `In Stock (${p.stock_quantity})` : 'Out of Stock (0)'}
-              </span>
-            </td>
-          </tr>
-        `).join('');
+      if (res.status === 401) {
+        window.location.reload();
+        return;
       }
+      const data = await res.json();
+      if (!res.ok || !data.success || !Array.isArray(data.products)) {
+        throw new Error((data && data.error) || `HTTP ${res.status}`);
+      }
+      document.getElementById("totalProductsCount").textContent = data.products.length;
+
+      if (data.products.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;">No products in inventory yet.</td></tr>';
+        return;
+      }
+
+      // Render most recent first using safe DOM nodes (prevents XSS)
+      const sorted = [...data.products].reverse();
+      tbody.innerHTML = '';
+      sorted.forEach(p => {
+        const tr = document.createElement('tr');
+
+        const tdName = document.createElement('td');
+        tdName.className = 'td-name';
+        const img = document.createElement('img');
+        img.className = 'prod-thumb';
+        const rawImg = String(p.image || p.img || '').trim();
+        img.src = (rawImg.startsWith('/uploads/') || rawImg.startsWith('/assets/') || /^https?:\/\//i.test(rawImg))
+          ? rawImg
+          : '/uploads/blue_shirt.jpeg';
+        img.onerror = function () { this.src = '/uploads/blue_shirt.jpeg'; };
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = p.name || '';
+        tdName.appendChild(img);
+        tdName.appendChild(nameSpan);
+        tr.appendChild(tdName);
+
+        const tdSku = document.createElement('td');
+        const codeEl = document.createElement('code');
+        codeEl.textContent = p.product_id || '';
+        tdSku.appendChild(codeEl);
+        tr.appendChild(tdSku);
+
+        const tdCat = document.createElement('td');
+        tdCat.textContent = `${p.category || ''} / ${p.subcategory || '-'}`;
+        tr.appendChild(tdCat);
+
+        const tdForm = document.createElement('td');
+        tdForm.textContent = p.formality || '';
+        tr.appendChild(tdForm);
+
+        const tdColor = document.createElement('td');
+        tdColor.textContent = p.color || '';
+        tr.appendChild(tdColor);
+
+        const tdPrice = document.createElement('td');
+        tdPrice.style.fontWeight = '600';
+        tdPrice.style.color = '#fff';
+        tdPrice.textContent = `₹${Number(p.price || 0).toLocaleString()}`;
+        tr.appendChild(tdPrice);
+
+        const tdStock = document.createElement('td');
+        const stockSpan = document.createElement('span');
+        const qty = Number(p.stock_quantity || 0);
+        stockSpan.className = `stock-badge ${qty > 0 ? 'stock-in' : 'stock-out'}`;
+        stockSpan.textContent = qty > 0 ? `In Stock (${qty})` : 'Out of Stock (0)';
+        tdStock.appendChild(stockSpan);
+        tr.appendChild(tdStock);
+
+        tbody.appendChild(tr);
+      });
     } catch(e) {
-      console.warn("Failed to load inventory table:", e);
+      showAlert("danger", "Failed to load shop inventory: " + e.message);
+      tbody.innerHTML = '';
+      const errTr = document.createElement('tr');
+      const errTd = document.createElement('td');
+      errTd.colSpan = 7;
+      errTd.style.textAlign = 'center';
+      errTd.style.color = '#f87171';
+      errTd.textContent = 'Unable to load shop inventory. Please refresh or check backend status.';
+      errTr.appendChild(errTd);
+      tbody.appendChild(errTr);
+    }
+  }
+
+  async function logoutStaff() {
+    try {
+      await fetch('/api/staff/logout', { method: 'POST' });
+    } finally {
+      window.location.reload();
     }
   }
 

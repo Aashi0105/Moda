@@ -149,10 +149,12 @@ Moda/
 ├── data/                       # Local JSON stores for shop inventory (inventory.json, wardrobe.json) and app data
 ├── public/                     # Static assets and uploads
 ├── api.py                      # Python HTTP REST API server (Port 5000)
+├── app.py                      # Developer Streamlit debugging tool only
 ├── graph.py                    # LangGraph StateGraph & Supervisor logic
 ├── server.js                   # Node.js/Express web server (Port 3000)
 ├── setup_db.py                 # SQLite wardrobe database initialisation script
 ├── staff.html                  # Staff cataloging and product review portal
+├── start.js                    # Cross-platform startup script (powers npm start)
 ├── test_env.py                 # Environment and dependency verification script
 ├── requirements.txt            # Python dependencies
 ├── package.json                # Node.js dependencies and scripts
@@ -170,96 +172,77 @@ Both documents are drafts and have not yet been tested with real users.
 
 ---
 
-## 🚀 Getting Started
+## 🚀 Quick Start
+
+Follow these steps to run Moda from a fresh clone:
 
 ### Prerequisites
 
 * **Python**: 3.10 to 3.12
 * **Node.js**: v18 or later
-* **Google Gemini API Key**: Obtainable free from [Google AI Studio](https://aistudio.google.com/)
+* **Google Gemini API Key**: Free from [Google AI Studio](https://aistudio.google.com/)
 
-### 1. Clone the Repository
+---
 
+### 1. Install Dependencies
+
+**Python:**
 ```bash
-git clone https://github.com/Aashi0105/Moda.git
-cd Moda
-```
-
-### 2. Python Environment Setup
-
-Create and activate a virtual environment, then install Python dependencies:
-
-**Windows (PowerShell):**
-```powershell
+# Windows
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
 
-**macOS / Linux:**
-```bash
+# macOS / Linux
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Node.js Setup
-
-Install frontend and server dependencies:
-
+**Node.js:**
 ```bash
 npm install
 ```
 
-### 4. Database Setup
+### 2. Configure Environment Variables
 
-Initialize the local SQLite database. This creates `wardrobe.db` seeded with demo shop inventory items:
-
+Copy `.env.example` to `.env`:
 ```bash
-python setup_db.py
-```
+# Windows
+copy .env.example .env
 
-> **Note**: `wardrobe.db` is intentionally excluded from Git. Running `python setup_db.py` deterministically generates the database locally.
-
-### 5. Environment Variables
-
-Copy the example environment template and add your API credentials:
-
-```bash
+# macOS / Linux
 cp .env.example .env
 ```
-
 Open `.env` and set your Google Gemini API key:
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
 GOOGLE_API_KEY=your_gemini_api_key_here
 ```
 
-### 6. Verify Environment
+### 3. Initialize the Database
 
-Run the automated diagnostic check to ensure all dependencies and credentials are functioning:
-
+Seed the local SQLite database (`wardrobe.db`) from `data/inventory.json`:
 ```bash
-python test_env.py
+python setup_db.py
+```
+*(Note: `wardrobe.db` is also automatically created and seeded on test runs via `tests/conftest.py`).*
+
+### 4. Start the Application
+
+Start both the Node.js web server and the Python LangGraph backend with a single command:
+```bash
+npm start
 ```
 
-### 7. Running the Application
+This starts both services and prints their URLs:
+* **Customer Stylist Assistant**: [http://localhost:3000](http://localhost:3000)
+* **Staff Catalog Portal**: [http://localhost:3000/staff](http://localhost:3000/staff)
+* **Python LangGraph API**: [http://localhost:5000/recommend](http://localhost:5000/recommend)
 
-Start both the Python LangGraph backend and the Node.js web server:
+Press `Ctrl+C` in your terminal to cleanly stop both servers.
 
-**Terminal 1 — Python LangGraph REST API:**
-```bash
-python api.py
-```
-*API runs at `http://localhost:5000/recommend`*
-
-**Terminal 2 — Node.js / Express Web Server:**
-```bash
-node server.js
-```
-*Web application runs at `http://localhost:3000`*
-
-Open `http://localhost:3000` in your browser.
+> **Developer Note**: `app.py` is available as a developer Streamlit debugging tool only (`streamlit run app.py`). The production customer and staff experience is served via `npm start`.
 
 ---
 

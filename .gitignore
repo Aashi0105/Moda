@@ -24,6 +24,16 @@ yarn-error.log*
 wardrobe.db
 *.sqlite3
 
+# User & runtime data — never commit personal profiles or user activity
+data/users.json
+data/saved_looks.json
+data/planner.json
+data/moodboards.json
+data/match_history.json
+data/style_dna_history.json
+data/style_recommendations.json
+data/generated_builds.json
+
 # Runtime Uploads (ignore personal/user garment uploads and avatars)
 public/uploads/*
 !public/uploads/.gitkeep

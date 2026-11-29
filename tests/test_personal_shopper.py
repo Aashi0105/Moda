@@ -459,7 +459,7 @@ def test_zero_stock_products_excluded(default_weather):
 # 21. CALENDAR / DNA / PERSONAL WARDROBE CONCEPTS ABSENT FROM CUSTOMER UI
 # ------------------------------------------------------------------------------
 def test_personal_wardrobe_concepts_absent_from_customer_ui():
-    html_path = os.path.join(ROOT_DIR, "index.html")
+    html_path = os.path.join(ROOT_DIR, "public", "index.html")
     with open(html_path, "r", encoding="utf-8") as f:
         content = f.read().lower()
     

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 import requests
+import pytest
 from http.server import HTTPServer
 from dotenv import load_dotenv
 
@@ -56,10 +57,11 @@ def test_parse_outfit_from_text_markdown_stripping():
     print("  ✓ Markdown stripping and wardrobe DB matching unit test passed.")
 
 
+@pytest.mark.network
 def test_api_recommend_endpoint():
     """Starts local API server, sends test request, and shuts down server cleanly."""
     port = 5005
-    httpd = HTTPServer(("", port), LangGraphAPIHandler)
+    httpd = HTTPServer(("127.0.0.1", port), LangGraphAPIHandler)
 
     def serve_single():
         httpd.handle_request()
@@ -72,16 +74,17 @@ def test_api_recommend_endpoint():
     print("      Moda API - LangGraph REST Test       ")
     print("==================================================\n")
 
-    url = f"http://localhost:{port}/recommend"
+    url = f"http://127.0.0.1:{port}/recommend"
     payload = {
         "prompt": "What should I wear for a smart casual meeting in Vadodara today?",
         "city": "Vadodara"
     }
+    headers = {"X-Internal-Token": os.getenv("INTERNAL_API_TOKEN", "")}
 
     print(f"[TEST] Sending POST request to '{url}'...")
     print("  Payload:", payload)
 
-    response = requests.post(url, json=payload, timeout=30)
+    response = requests.post(url, json=payload, headers=headers, timeout=30)
 
 
     server_thread.join(timeout=2)

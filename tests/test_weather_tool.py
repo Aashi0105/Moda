@@ -5,6 +5,7 @@ Tests the weather tool directly without any agent or LangGraph overhead.
 
 import sys
 import os
+import pytest
 
 # Ensure root project directory is in python path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -12,6 +13,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from tools.weather import get_weather
 
 
+@pytest.mark.network
 def test_weather_valid_city():
     """Test fetching weather for a valid city."""
     city_name = "Vadodara"
@@ -41,6 +43,7 @@ def test_weather_valid_city():
         raise e
 
 
+@pytest.mark.network
 def test_weather_invalid_city():
     """Test error handling when given an unresolvable city name."""
     invalid_city = "NonExistentCityX1Y2Z3"

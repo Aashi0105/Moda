@@ -6,6 +6,7 @@ Supervisor -> Weather Agent -> Supervisor -> Wardrobe Agent -> Supervisor -> Sty
 
 import sys
 import os
+import pytest
 from dotenv import load_dotenv
 
 # Ensure root project directory is in python path & load .env explicitly
@@ -16,6 +17,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from graph import app_graph, AgentState
 
 
+@pytest.mark.network
 def test_full_langgraph_routing():
     """Test full multi-agent orchestration via LangGraph."""
     user_prompt = "What should I wear for a smart casual meeting in Vadodara today?"

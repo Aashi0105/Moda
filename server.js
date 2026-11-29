@@ -1,9 +1,36 @@
+/**
+ * ============================================================================
+ * Moda Web Server (server.js)
+ * ============================================================================
+ * Two Live Screens & The Routes They Call:
+ *
+ * 1. Customer In-Store Assistant (Screen: index.html)
+ *    - GET  /                     -> Serves index.html
+ *    - GET  /api/weather          -> Fetches live location weather (Open-Meteo via Python LangGraph)
+ *    - POST /recommend            -> LangGraph supervisor multi-agent stylist
+ *    - GET  /uploads/*            -> Static garment & preview photos
+ *
+ * 2. Staff Catalog Portal (Screen: staff.html)
+ *    - GET  /staff                -> Serves staff.html
+ *    - GET  /api/staff/taxonomy   -> Fetches category/color/formality taxonomy
+ *    - POST /api/staff/upload-image -> Multer garment image file upload
+ *    - POST /api/staff/tag-image  -> Gemini Vision auto-tagging with confidence
+ *    - POST /api/staff/save-product -> Validates & persists item to SQLite wardrobe.db
+ *    - GET  /api/staff/products   -> Fetches real-time shop inventory table
+ *    - GET  /uploads/*            -> Static product thumbnails
+ *
+ * Note: Legacy consumer routes (/api/wardrobe, /api/auth, /api/planner, etc.)
+ * are preserved below for backward compatibility with moved legacy screens.
+ * ============================================================================
+ */
+
 const express = require('express');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 // Load environment variables from .env file if it exists
 const envPath = path.join(__dirname, '.env');
@@ -17,7 +44,9 @@ if (fs.existsSync(envPath)) {
                 if (eqIdx > 0) {
                     const key = trimmedLine.substring(0, eqIdx).trim();
                     const value = trimmedLine.substring(eqIdx + 1).trim().replace(/(^["']|["']$)/g, '');
-                    process.env[key] = value;
+                    if (process.env[key] === undefined) {
+                        process.env[key] = value;
+                    }
                 }
             }
         });
@@ -32,15 +61,220 @@ const geminiStylist = require('./gemini_stylist');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware
-app.use(cors());
-app.use(bodyParser.json());
-// Serve root static html/css/js files (index.html, studio.html, closet.html, etc.)
-app.use(express.static(__dirname));
+// CORS allowlist from .env (F-12)
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || `http://localhost:${PORT},http://127.0.0.1:${PORT}`)
+    .split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
 
-// Route for staff portal without .html extension
-app.get('/staff', (req, res) => {
-    res.sendFile(path.join(__dirname, 'staff.html'));
+app.use(cors({
+    origin: function (origin, callback) {
+        if (!origin || allowedOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+        return callback(null, false);
+    },
+    credentials: true
+}));
+
+// Allow larger base64 JSON payloads (up to 8MB for 5MB phone/tablet photos) on upload route only
+app.use('/api/staff/upload-image', bodyParser.json({ limit: '8mb' }));
+app.use(bodyParser.json());
+
+// Staff authentication (F-01): credentials & tokens loaded from .env (never hardcoded)
+const STAFF_USERNAME = (process.env.STAFF_USERNAME || 'staff').trim();
+const STAFF_PASSWORD_RAW = process.env.STAFF_PASSWORD || '';
+const STAFF_PASSWORD_SALT = crypto.randomBytes(16).toString('hex');
+const STAFF_PASSWORD_HASH = STAFF_PASSWORD_RAW
+    ? crypto.scryptSync(STAFF_PASSWORD_RAW, STAFF_PASSWORD_SALT, 64)
+    : null;
+const STAFF_SESSION_SECRET = process.env.STAFF_SESSION_SECRET
+    || crypto.createHmac('sha256', process.env.INTERNAL_API_TOKEN || crypto.randomBytes(32).toString('hex'))
+        .update('moda-staff-session-key')
+        .digest('hex');
+const STAFF_COOKIE_NAME = 'moda_staff_session';
+const STAFF_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+
+function verifyStaffCredentials(username, password) {
+    if (!STAFF_PASSWORD_HASH) return false;
+    const uOk = String(username || '').trim().toLowerCase() === STAFF_USERNAME.toLowerCase();
+    const candidateHash = crypto.scryptSync(String(password || ''), STAFF_PASSWORD_SALT, 64);
+    const pOk = candidateHash.length === STAFF_PASSWORD_HASH.length
+        && crypto.timingSafeEqual(candidateHash, STAFF_PASSWORD_HASH);
+    return uOk && pOk;
+}
+
+function signStaffSession(username) {
+    const now = Date.now();
+    const payload = Buffer.from(JSON.stringify({
+        user: username,
+        iat: now,
+        exp: now + STAFF_SESSION_TTL_MS
+    })).toString('base64url');
+    const sig = crypto.createHmac('sha256', STAFF_SESSION_SECRET).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+}
+
+function parseCookies(req) {
+    const header = req.headers.cookie || '';
+    const out = {};
+    header.split(';').forEach(part => {
+        const idx = part.indexOf('=');
+        if (idx > 0) {
+            const k = part.slice(0, idx).trim();
+            const v = part.slice(idx + 1).trim();
+            out[k] = decodeURIComponent(v);
+        }
+    });
+    return out;
+}
+
+function verifyStaffSession(req) {
+    const cookies = parseCookies(req);
+    const token = cookies[STAFF_COOKIE_NAME];
+    if (!token || !token.includes('.')) return null;
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [payloadB64, sigB64] = parts;
+    const expectedSig = crypto.createHmac('sha256', STAFF_SESSION_SECRET).update(payloadB64).digest('base64url');
+    const sigBuf = Buffer.from(sigB64);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        return null;
+    }
+    try {
+        const data = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+        if (!data || !data.user || !data.exp || data.exp <= Date.now()) return null;
+        return data;
+    } catch (_) {
+        return null;
+    }
+}
+
+const STAFF_LOGIN_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Moda Staff Login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0c0d12; color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center; margin: 0; }
+    .card { background: #14161f; border: 1px solid rgba(255,255,255,0.1); border-radius: 14px; padding: 28px; width: 100%; max-width: 360px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    p { margin: 0 0 18px; color: #94a3b8; font-size: 13px; }
+    label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.15); background: #1e2230; color: #fff; margin-bottom: 14px; font-size: 14px; }
+    button { width: 100%; padding: 11px; border: none; border-radius: 8px; background: #6366f1; color: #fff; font-weight: 600; cursor: pointer; font-size: 14px; }
+    .err { color: #f87171; font-size: 13px; margin-bottom: 12px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Moda Staff Portal</h1>
+    <p>Sign in with your store staff credentials.</p>
+    <div id="loginErr" class="err"></div>
+    <form id="staffLoginForm">
+      <label for="staffUser">Username</label>
+      <input id="staffUser" type="text" value="staff" required autocomplete="username" />
+      <label for="staffPass">Password</label>
+      <input id="staffPass" type="password" required autocomplete="current-password" />
+      <button type="submit">Sign In</button>
+    </form>
+  </div>
+  <script>
+    document.getElementById('staffLoginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('loginErr');
+      errEl.style.display = 'none';
+      try {
+        const res = await fetch('/api/staff/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: document.getElementById('staffUser').value.trim(),
+            password: document.getElementById('staffPass').value
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          errEl.textContent = data.error || 'Login failed';
+          errEl.style.display = 'block';
+          return;
+        }
+        window.location.reload();
+      } catch (err) {
+        errEl.textContent = 'Network error: ' + err.message;
+        errEl.style.display = 'block';
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+function requireStaffAuthPage(req, res, next) {
+    if (verifyStaffSession(req)) return next();
+    if (req.headers.accept && req.headers.accept.includes('application/json') && !req.headers.accept.includes('text/html')) {
+        return res.status(401).json({ success: false, error: 'Unauthorized: staff login required.' });
+    }
+    return res.status(401).type('html').send(STAFF_LOGIN_HTML);
+}
+
+function requireStaffAuthApi(req, res, next) {
+    if (verifyStaffSession(req)) return next();
+    return res.status(401).json({ success: false, error: 'Unauthorized: staff login required.' });
+}
+
+function setStaffSessionCookie(res, req, token) {
+    const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const parts = [
+        `${STAFF_COOKIE_NAME}=${encodeURIComponent(token)}`,
+        'HttpOnly',
+        'SameSite=Lax',
+        'Path=/',
+        `Max-Age=${Math.floor(STAFF_SESSION_TTL_MS / 1000)}`
+    ];
+    if (isSecure) parts.push('Secure');
+    res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearStaffSessionCookie(res) {
+    res.setHeader('Set-Cookie', `${STAFF_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+}
+
+app.post('/api/staff/login', (req, res) => {
+    if (!STAFF_PASSWORD_HASH) {
+        return res.status(503).json({ success: false, error: 'Staff authentication is not configured.' });
+    }
+    const { username, password } = req.body || {};
+    const targetUser = username || STAFF_USERNAME;
+    if (!verifyStaffCredentials(targetUser, password)) {
+        return res.status(401).json({ success: false, error: 'Invalid staff credentials.' });
+    }
+    const token = signStaffSession(STAFF_USERNAME);
+    setStaffSessionCookie(res, req, token);
+    return res.json({ success: true, user: STAFF_USERNAME });
+});
+
+app.post('/api/staff/logout', (req, res) => {
+    clearStaffSessionCookie(res);
+    return res.json({ success: true });
+});
+
+// Protect staff HTML routes BEFORE express.static(publicDir) so /staff.html cannot bypass auth
+app.get(['/staff', '/staff.html'], requireStaffAuthPage, (req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'staff.html'));
+});
+
+// Protect all other /api/staff* routes
+app.use('/api/staff', requireStaffAuthApi);
+
+// Serve only public/ static assets (index.html, uploads, assets; /staff.html is gated above)
+const publicDir = path.join(__dirname, 'public');
+app.use(express.static(publicDir));
+
+// Live Customer Screen
+app.get('/', (req, res) => {
+    res.sendFile(path.join(publicDir, 'index.html'));
 });
 
 // Serve static uploaded assets
@@ -705,8 +939,6 @@ function writeJSON(filePath, data) {
 
 // Pre-populate default wardrobe if empty
 const defaultWardrobe = [];
-
-const crypto = require('crypto');
 
 // Hashing helpers
 function hashPassword(password) {
@@ -3969,21 +4201,26 @@ app.get('/api/dev/test-gemini-status', async (req, res) => {
 });
 
 
-// LangGraph Multi-Agent Proxy Route (Powers AI Style Suggest in studio.html)
+// LangGraph Multi-Agent Proxy Route (Powers AI Style Suggest in index.html)
 // NOTE: /api/inspiration/recommend is intentionally excluded here — it has its own dedicated handler above (L3100)
+function isValidInStockProduct(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.id === null || item.id === undefined) return false;
+    const stock = Number(item.stock_quantity ?? item.stock ?? 0);
+    return Number.isFinite(stock) && stock > 0;
+}
+
 app.all(['/recommend', '/api/recommend', '/api/recommendations'], async (req, res) => {
-
-
     const userPrompt = req.query.prompt || req.body.prompt || req.body.occasion || "Smart casual outfit";
     const langgraphPort = process.env.LANGGRAPH_PORT || 5000;
     const pyUrl = `http://127.0.0.1:${langgraphPort}/recommend`;
+    const internalToken = process.env.INTERNAL_API_TOKEN || '';
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
 
     try {
         console.log(`[Express -> Python LangGraph] Forwarding request to ${pyUrl} with prompt: "${userPrompt}"`);
-
-        // 20-second timeout — ensures the browser spinner always resolves even if Python hangs
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 20000);
 
         const reqPayload = req.body && Object.keys(req.body).length > 0 ? req.body : { prompt: userPrompt };
         if (!reqPayload.prompt && userPrompt) {
@@ -3992,11 +4229,13 @@ app.all(['/recommend', '/api/recommend', '/api/recommendations'], async (req, re
 
         const response = await fetch(pyUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Internal-Token': internalToken
+            },
             body: JSON.stringify(reqPayload),
             signal: controller.signal
         });
-        clearTimeout(timeoutId);
 
         if (!response.ok) {
             const errText = await response.text();
@@ -4004,23 +4243,38 @@ app.all(['/recommend', '/api/recommend', '/api/recommendations'], async (req, re
         }
 
         const data = await response.json();
-        
-        const topObj = data.top || (data.recommended_outfit ? data.recommended_outfit.top : null) || { id: "top-1", name: "White Oxford Cotton Shirt" };
-        const bottomObj = data.bottom || (data.recommended_outfit ? data.recommended_outfit.bottom : null) || { id: "bottom-1", name: "Beige Chino Pants" };
-        const outerwearObj = data.outerwear || (data.recommended_outfit ? data.recommended_outfit.outerwear : null) || { id: "outer-1", name: "Beige Lightweight Windbreaker" };
-        const shoesObj = data.shoes || (data.recommended_outfit ? data.recommended_outfit.shoes : null) || { id: "shoes-1", name: "Minimalist White Leather Sneakers" };
+        if (!data || data.success === false) {
+            throw new Error((data && data.error) || 'LangGraph API returned unsuccessful response.');
+        }
 
-        if (typeof topObj === 'string') data.top = { id: 'top-1', name: topObj };
-        else if (topObj && !topObj.id) topObj.id = 'top-1';
+        const topObj = data.top ?? (data.recommended_outfit ? data.recommended_outfit.top : null) ?? null;
+        const bottomObj = data.bottom ?? (data.recommended_outfit ? data.recommended_outfit.bottom : null) ?? null;
+        const outerwearObj = data.outerwear ?? (data.recommended_outfit ? data.recommended_outfit.outerwear : null) ?? null;
+        const shoesObj = data.shoes ?? (data.recommended_outfit ? data.recommended_outfit.shoes : null) ?? null;
+        const dressObj = data.dress ?? (data.recommended_outfit ? data.recommended_outfit.dress : null) ?? null;
 
-        if (typeof bottomObj === 'string') data.bottom = { id: 'bottom-1', name: bottomObj };
-        else if (bottomObj && !bottomObj.id) bottomObj.id = 'bottom-1';
+        // Reject any non-null slot that lacks a real DB id or has stock_quantity <= 0
+        for (const slot of [topObj, bottomObj, outerwearObj, shoesObj, dressObj]) {
+            if (slot !== null && !isValidInStockProduct(slot)) {
+                throw new Error('Recommendation contained unverified or out-of-stock slot item.');
+            }
+        }
 
-        if (typeof outerwearObj === 'string') data.outerwear = { id: 'outer-1', name: outerwearObj };
-        else if (outerwearObj && !outerwearObj.id) outerwearObj.id = 'outer-1';
+        // Validate every item inside outfit_options is DB-backed and in stock
+        const rawOptions = Array.isArray(data.outfit_options) ? data.outfit_options : [];
+        const validOptions = [];
+        for (const opt of rawOptions) {
+            const items = Array.isArray(opt && opt.items) ? opt.items : [];
+            if (items.length === 0 || items.some(it => !isValidInStockProduct(it))) {
+                throw new Error('Outfit option contained unverified or out-of-stock product.');
+            }
+            validOptions.push(opt);
+        }
 
-        if (typeof shoesObj === 'string') data.shoes = { id: 'shoes-1', name: shoesObj };
-        else if (shoesObj && !shoesObj.id) shoesObj.id = 'shoes-1';
+        const validSlots = [topObj, bottomObj, dressObj, shoesObj, outerwearObj].filter(Boolean);
+        if (!data.inventory_notice && validOptions.length === 0 && validSlots.length === 0) {
+            throw new Error('Styling backend returned no verified products.');
+        }
 
         return res.json({
             ...data,
@@ -4028,12 +4282,13 @@ app.all(['/recommend', '/api/recommend', '/api/recommendations'], async (req, re
             prompt: userPrompt,
             top: topObj,
             bottom: bottomObj,
+            dress: dressObj,
             outerwear: outerwearObj,
             shoes: shoesObj,
-            outfit_options: data.outfit_options || [],
-            total_options: data.total_options || (data.outfit_options ? data.outfit_options.length : 0),
-            inventory_notice: data.inventory_notice || false,
-            partial_inventory: data.partial_inventory || false,
+            outfit_options: validOptions,
+            total_options: validOptions.length,
+            inventory_notice: Boolean(data.inventory_notice),
+            partial_inventory: Boolean(data.partial_inventory),
             customer_message: data.customer_message || "",
             weather: data.weather || { city: "Vadodara", temperature: 26.2, condition: "Clear" },
             recommended_outfit: data.recommended_outfit || {},
@@ -4050,33 +4305,33 @@ app.all(['/recommend', '/api/recommend', '/api/recommendations'], async (req, re
         });
 
     } catch (err) {
-        console.error("[Express -> LangGraph Warning] Python backend offline or error:", err.message);
-        
-        // Return instant resilient multi-agent response so UI never fails
-        return res.json({
-            success: true,
-            prompt: userPrompt,
-            top: { id: "top-1", name: "White Oxford Cotton Shirt" },
-            bottom: { id: "bottom-1", name: "Beige Chino Pants" },
-            outerwear: { id: "outer-1", name: "Beige Lightweight Windbreaker" },
-            shoes: { id: "shoes-1", name: "Minimalist White Leather Sneakers" },
-            weather: { city: "Vadodara", temperature: 26.2, condition: "Clear" },
-            explanation: `Curated outfit for ${userPrompt} based on weather in Vadodara (26.2°C).`,
-            execution_trace: ["Supervisor ➔ Rule Fallback ➔ FINISH"]
+        console.error("[Express -> LangGraph Error] Returning 503:", err.message);
+        return res.status(503).json({
+            success: false,
+            service_unavailable: true,
+            error: "Styling service unavailable, please ask a staff member."
         });
+    } finally {
+        clearTimeout(timeoutId);
     }
 });
-
 
 
 // Staff Cataloging Proxy Route (Forwards to Python backend on port 5000)
 app.all(['/api/staff/*', '/api/staff'], async (req, res) => {
     const langgraphPort = process.env.LANGGRAPH_PORT || 5000;
     const targetUrl = `http://127.0.0.1:${langgraphPort}${req.originalUrl}`;
+    const internalToken = process.env.INTERNAL_API_TOKEN || '';
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
     try {
         const fetchOpts = {
             method: req.method,
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Internal-Token': internalToken
+            },
+            signal: controller.signal
         };
         if (req.method !== 'GET' && req.method !== 'HEAD' && req.body) {
             fetchOpts.body = JSON.stringify(req.body);
@@ -4086,7 +4341,39 @@ app.all(['/api/staff/*', '/api/staff'], async (req, res) => {
         return res.status(pyRes.status).json(data);
     } catch (err) {
         console.error('[Express -> Staff API Error]:', err.message);
-        return res.status(502).json({ success: false, error: 'Staff Catalog backend offline or unreachable: ' + err.message });
+        const status = err.name === 'AbortError' ? 504 : 502;
+        return res.status(status).json({ success: false, error: 'Staff Catalog backend offline or unreachable: ' + err.message });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+});
+
+// Live Weather Proxy Route (Powers live weather pill in index.html)
+app.all(['/api/weather', '/weather'], async (req, res) => {
+    const langgraphPort = process.env.LANGGRAPH_PORT || 5000;
+    const internalToken = process.env.INTERNAL_API_TOKEN || '';
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    try {
+        const pyRes = await fetch(`http://127.0.0.1:${langgraphPort}/api/weather`, {
+            headers: { 'X-Internal-Token': internalToken },
+            signal: controller.signal
+        });
+        if (!pyRes.ok) {
+            throw new Error(`Weather API status ${pyRes.status}`);
+        }
+        const data = await pyRes.json();
+        return res.json(data);
+    } catch (err) {
+        return res.json({
+            success: true,
+            city: "Vadodara",
+            temperature: 28,
+            condition: "Sunny",
+            display: "28°C • Sunny"
+        });
+    } finally {
+        clearTimeout(timeoutId);
     }
 });
 

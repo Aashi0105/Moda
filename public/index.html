@@ -203,9 +203,6 @@
         <a href="index.html" class="px-3 py-1.5 bg-roseAccent text-white font-label text-[9px] tracking-widest rounded-md shadow-md active:scale-95 transition-all rotate-[-1deg] font-bold">
             🌸 Stylist
         </a>
-        <a href="/staff" class="px-3 py-1.5 bg-violetAccentLight/85 border border-violetAccent/20 text-violetAccent font-label text-[9px] tracking-widest rounded-md shadow-sm active:scale-95 transition-all rotate-[1deg] opacity-90 hover:opacity-100">
-            🏷️ Staff Portal
-        </a>
     </div>
 
     <!-- Double-Page Spiral Binder Notebook Wrapper -->
@@ -382,8 +379,6 @@
             <div class="hidden md:flex absolute right-[-38px] top-8 flex-col gap-2 z-30 select-none">
                 <a class="bg-roseAccent text-white font-sans text-[10px] font-extrabold tracking-widest pl-4 pr-5 py-2.5 rounded-r-xl cursor-pointer hover:translate-x-1 transition-all shadow-[4px_2px_8px_rgba(0,0,0,0.15)] border-y border-r border-white/20 flex items-center gap-1 z-10"
                     href="index.html">🌸 STYLIST</a>
-                <a class="bg-violetAccent/80 text-white font-sans text-[9px] font-bold tracking-wider pl-3 pr-4 py-2 rounded-r-lg cursor-pointer hover:translate-x-1.5 hover:bg-violetAccent hover:text-white transition-all shadow-[2px_1px_4px_rgba(0,0,0,0.08)] border-y border-r border-white/10"
-                    href="/staff">🏷️ STAFF</a>
             </div>
 
             <!-- Page Header -->
@@ -412,21 +407,37 @@
                 <!-- Dynamically populated with look cards -->
             </div>
 
-            <!-- Page actions / Staff portal link -->
+            <!-- Page actions -->
             <div class="pt-3 border-t border-border flex justify-between items-center text-[9px] text-muted">
                 <button type="button" id="reset-look-btn" class="font-label text-muted hover:text-roseAccent transition-colors">
                     ↺ Reset / New Request
                 </button>
-                <a href="/staff" class="font-label text-muted hover:text-roseAccent transition-colors flex items-center gap-1">
-                    <span>Staff Catalog Portal</span>
-                    <span class="material-symbols-outlined text-[11px]">arrow_forward</span>
-                </a>
+                <span class="font-label text-muted/80">In-Store Styling Kiosk</span>
             </div>
         </div>
     </div>
 
     <!-- ─── Script Integration ─── -->
     <script>
+        function escapeHtml(val) {
+            if (val === null || val === undefined) return '';
+            return String(val)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function safeImageUrl(url, fallback = '/uploads/default.jpg') {
+            if (!url || typeof url !== 'string') return fallback;
+            const trimmed = url.trim();
+            if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/assets/') || /^https?:\/\//i.test(trimmed)) {
+                return escapeHtml(trimmed);
+            }
+            return fallback;
+        }
+
         let currentItemType = "Complete Outfit";
         let currentOccasion = "Birthday";
         let activeLookIndex = -1; // -1 means all looks
@@ -524,13 +535,26 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                const data = await res.json();
+                let data = null;
+                try {
+                    data = await res.json();
+                } catch (_) {
+                    data = null;
+                }
 
                 generateBtn.disabled = false;
                 generateBtn.innerHTML = originalBtnHtml;
 
-                if (!data || !data.success) {
-                    showErrorBanner('recommend-error', data?.error || 'Unable to curate recommendations.', 'red');
+                if (res.status === 503 || (data && data.service_unavailable)) {
+                    const unavailableMsg = 'Styling service unavailable, please ask a staff member.';
+                    showServiceUnavailableState(unavailableMsg);
+                    showErrorBanner('recommend-error', unavailableMsg, 'red');
+                    return;
+                }
+
+                if (!res.ok || !data || !data.success) {
+                    const errMsg = (data && data.error) || 'Unable to curate recommendations.';
+                    showErrorBanner('recommend-error', errMsg, 'red');
                     return;
                 }
 
@@ -541,8 +565,24 @@
                 console.error("Error calling recommend API:", err);
                 generateBtn.disabled = false;
                 generateBtn.innerHTML = originalBtnHtml;
-                showErrorBanner('recommend-net-error', 'Network error connecting to Moda Stylist backend.', 'red');
+                const unavailableMsg = 'Styling service unavailable, please ask a staff member.';
+                showServiceUnavailableState(unavailableMsg);
+                showErrorBanner('recommend-net-error', unavailableMsg, 'red');
             }
+        }
+
+        function showServiceUnavailableState(message) {
+            grid.classList.add('hidden');
+            if (tabsContainer) tabsContainer.classList.add('hidden');
+            if (noticeCard) noticeCard.classList.add('hidden');
+            if (adviceText) adviceText.textContent = message;
+            if (resultsCountBadge) resultsCountBadge.textContent = 'Service Offline';
+            emptyState.classList.remove('hidden');
+            emptyState.innerHTML = `
+                <span class="text-3xl mb-2">⚠️</span>
+                <h4 class="font-display text-sm text-main font-bold">Service Unavailable</h4>
+                <p class="font-handwriting text-xs text-pinterestRed mt-1 font-bold">${escapeHtml(message)}</p>
+            `;
         }
 
         function renderShopProducts(data, occasion, itemType) {
@@ -598,7 +638,7 @@
                 emptyState.innerHTML = `
                     <span class="text-3xl mb-2">🛍️</span>
                     <h4 class="font-display text-sm text-main font-bold">No In-Stock Matches Available</h4>
-                    <p class="font-handwriting text-xs text-roseAccent mt-1 font-bold">${customerMsg || "We don't currently have suitable in-stock pieces for this request."}</p>
+                    <p class="font-handwriting text-xs text-roseAccent mt-1 font-bold">${escapeHtml(customerMsg || "We don't currently have suitable in-stock pieces for this request.")}</p>
                 `;
                 return;
             }
@@ -678,9 +718,9 @@
                     <div class="flex items-center justify-between border-b border-border pb-1.5 pt-0.5">
                         <div class="flex items-center gap-2">
                             <span class="px-2 py-0.5 bg-roseAccent text-white font-label text-[8.5px] font-bold tracking-wider rounded-md shadow-xs">LOOK ${actualIndex + 1}</span>
-                            <h4 class="font-display text-sm text-main font-bold">${opt.title}</h4>
+                            <h4 class="font-display text-sm text-main font-bold">${escapeHtml(opt.title)}</h4>
                         </div>
-                        <span class="font-editorial italic text-xs text-roseAccent font-medium">${opt.vibe}</span>
+                        <span class="font-editorial italic text-xs text-roseAccent font-medium">${escapeHtml(opt.vibe)}</span>
                     </div>
                 `;
 
@@ -690,22 +730,29 @@
 
                 const itemsHtml = `
                     <div class="grid ${gridColsClass} gap-2">
-                        ${(opt.items || []).map(it => `
+                        ${(opt.items || []).map(it => {
+                            const safeImg = safeImageUrl(it.image);
+                            const safeName = escapeHtml(it.name);
+                            const safeCategory = escapeHtml(it.category);
+                            const safePrice = escapeHtml(Number(it.price).toLocaleString());
+                            const safeSizes = escapeHtml(Array.isArray(it.sizes) ? it.sizes.join(', ') : (it.sizes || 'All'));
+                            const safeStock = escapeHtml(Number(it.stock) || 0);
+                            return `
                             <div class="outfit-piece-card">
                                 <div class="w-full h-[95px] rounded-lg overflow-hidden border border-border bg-base flex items-center justify-center">
-                                    <img src="${it.image}" alt="${it.name}" class="w-full h-full object-cover" onerror="this.src='/uploads/default.jpg'" />
+                                    <img src="${safeImg}" alt="${safeName}" class="w-full h-full object-cover" onerror="this.src='/uploads/default.jpg'" />
                                 </div>
                                 <div class="flex items-center justify-between mt-1">
-                                    <span class="text-[7.5px] uppercase tracking-wider font-mono font-bold px-1.5 py-0.5 rounded bg-roseAccentLight text-roseAccent">${it.category}</span>
-                                    <span class="font-display text-xs text-roseAccent font-bold">₹${Number(it.price).toLocaleString()}</span>
+                                    <span class="text-[7.5px] uppercase tracking-wider font-mono font-bold px-1.5 py-0.5 rounded bg-roseAccentLight text-roseAccent">${safeCategory}</span>
+                                    <span class="font-display text-xs text-roseAccent font-bold">₹${safePrice}</span>
                                 </div>
-                                <h5 class="font-display text-[11px] text-main font-bold truncate leading-tight mt-0.5" title="${it.name}">${it.name}</h5>
+                                <h5 class="font-display text-[11px] text-main font-bold truncate leading-tight mt-0.5" title="${safeName}">${safeName}</h5>
                                 <div class="flex items-center justify-between text-[7.5px] text-muted pt-1 border-t border-border/50 mt-auto">
-                                    <span>Sizes: <strong class="text-main">${Array.isArray(it.sizes) ? it.sizes.join(', ') : (it.sizes || 'All')}</strong></span>
-                                    <span class="text-emeraldAccent font-semibold">${it.stock} in stock</span>
+                                    <span>Sizes: <strong class="text-main">${safeSizes}</strong></span>
+                                    <span class="text-emeraldAccent font-semibold">${safeStock} in stock</span>
                                 </div>
-                            </div>
-                        `).join('')}
+                            </div>`;
+                        }).join('')}
                     </div>
                 `;
 
@@ -714,16 +761,16 @@
                     <div class="bg-roseAccentLight/60 border border-roseAccent/30 rounded-xl px-3 py-1.5 flex items-center justify-between">
                         <div class="flex items-center gap-1.5">
                             <span class="font-label text-[8.5px] uppercase tracking-wider text-main font-bold">Total Look Price:</span>
-                            <span class="font-display text-sm font-extrabold text-pinterestRed">₹${Number(opt.total_price).toLocaleString()}</span>
+                            <span class="font-display text-sm font-extrabold text-pinterestRed">₹${escapeHtml(Number(opt.total_price).toLocaleString())}</span>
                         </div>
-                        <span class="text-[8px] font-mono text-muted uppercase tracking-wider">${itemsCount} In-Stock Pieces</span>
+                        <span class="text-[8px] font-mono text-muted uppercase tracking-wider">${escapeHtml(itemsCount)} In-Stock Pieces</span>
                     </div>
                 `;
 
                 // Stylist Rationale Note
                 const rationaleHtml = `
                     <div class="text-[9px] text-main/80 leading-relaxed bg-base/60 p-2 rounded-lg border border-border/60">
-                        <strong class="text-roseAccent font-bold">💡 Stylist Note:</strong> ${opt.rationale}
+                        <strong class="text-roseAccent font-bold">💡 Stylist Note:</strong> ${escapeHtml(opt.rationale)}
                     </div>
                 `;
 

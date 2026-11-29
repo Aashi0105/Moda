@@ -5,6 +5,7 @@ Tests the Weather Agent and its LLM tool-calling logic independently.
 
 import sys
 import os
+import pytest
 from dotenv import load_dotenv
 
 # Ensure root project directory is in python path & load .env explicitly
@@ -15,6 +16,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from agents.weather_agent import run_weather_agent
 
 
+@pytest.mark.network
 def test_weather_agent():
     """Test running Weather Agent with natural language city prompt."""
     query = "Check the current weather in Vadodara for today."
